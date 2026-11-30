@@ -1,0 +1,5 @@
+numpy==2.5.5
+pytest==9.2.0
+tiktoken==0.14.0
+torch==2.15.0
+transformers==5.24.1

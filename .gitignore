@@ -1,0 +1,17 @@
+# env
+.venv/
+__pycache__/
+*.egg-info/
+.ipynb_checkpoints/
+.DS_Store
+
+# big / generated stuff — never commit
+*.pt
+*.pth
+*.bin
+*.safetensors
+checkpoints/
+data/
+runs/
+traces/
+wandb/
