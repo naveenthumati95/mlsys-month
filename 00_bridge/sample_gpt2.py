@@ -31,21 +31,36 @@ def sample(model: GPT, idx: torch.Tensor, max_length: int, top_k: int, generator
     (multinomial renormalizes, so no need to divide topk_probs by their sum.)
     """
     # TODO
-    raise NotImplementedError
-
+    B, T0 = idx.shape
+    for _ in range(max_length-T0):
+        logits = model(idx)[0][:,-1,:] # (B,V)
+        probs = F.softmax(logits, dim=-1)
+        topk_probs, topk_idx = torch.topk(probs, top_k) # each (B,top_k)
+        pick = torch.multinomial(topk_probs,1,generator=generator)
+        next_tok = torch.gather(topk_idx, -1, pick) # (B,1)
+        idx = torch.cat([idx, next_tok], dim=-1)
+    return idx
 
 def main():
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     print("device:", device)
 
     # TODO: model = GPT.from_pretrained("gpt2"), .eval(), .to(device)
+    model = GPT.from_pretrained("gpt2")
+    model.eval()
+    model = model.to(device)
     # TODO: enc = tiktoken.get_encoding("gpt2"); tokens = enc.encode(PROMPT)
+    enc = tiktoken.get_encoding("gpt2")
+    tokens = enc.encode(PROMPT)
     # TODO: idx = tensor of shape (NUM_SAMPLES, len(tokens)) on device (repeat the prompt per row)
+    idx = torch.tensor([tokens for _ in range(NUM_SAMPLES)], device=device, dtype=torch.long)
     # TODO: g = torch.Generator(device=device).manual_seed(SEED)
     #       (if MPS complains about generator device, sample on CPU or make the generator on 'cpu')
+    g = torch.Generator(device=device).manual_seed(SEED)
     # TODO: out = sample(...); print each row decoded, prefixed with '>'
-    raise NotImplementedError
-
+    out = sample(model, idx, MAX_LENGTH, TOP_K, g)
+    for row in out:
+        print(">", enc.decode(row.tolist()))
 
 if __name__ == "__main__":
     main()

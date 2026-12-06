@@ -32,12 +32,17 @@ class CausalSelfAttention(nn.Module):
         super().__init__()
         assert config.n_embd % config.n_head == 0
         # TODO: self.c_attn = Linear(C -> 3C)   (q, k, v for ALL heads in one matmul, with bias)
+        self.c_attn = nn.Linear(config.n_embd, 3*config.n_embd)
         # TODO: self.c_proj = Linear(C -> C)    (output projection, with bias)
+        self.c_proj = nn.Linear(config.n_embd, config.n_embd)
+        # TODO (Day 3): mark c_proj for residual-scaled init, e.g. self.c_proj.SCALE_INIT = 1
         # TODO: store n_head and n_embd
+        self.n_head = config.n_head
+        self.n_embd = config.n_embd
         # TODO: causal mask buffer of shape (1, 1, block_size, block_size) so it broadcasts over (B, nh, T, T).
         #       Name it e.g. 'causal_mask' (NOT 'bias') and pass persistent=False so it never
         #       appears in state_dict() -> your keys line up with HF's parameter keys.
-        raise NotImplementedError
+        self.register_buffer('causal_mask', torch.tril(torch.ones(config.block_size, config.block_size)), persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -52,20 +57,37 @@ class CausalSelfAttention(nn.Module):
           7. transpose back + .contiguous().view            -> (B, T, C)
           8. c_proj
         """
-        raise NotImplementedError
-
+        B,T,C = x.shape
+        qkv = self.c_attn(x) # (B,T,3*C)
+        nh = self.n_head
+        hs = self.n_embd // self.n_head
+        q = qkv[:,:,:C].view(B,T,nh,hs).transpose(1,2) # (B,nh,T,hs)
+        k = qkv[:,:,C:2*C].view(B,T,nh,hs).transpose(1,2) # same
+        v = qkv[:,:,2*C:].view(B,T,nh,hs).transpose(1,2) # same
+        wei = q @ k.transpose(-2,-1) * hs**-0.5 # (B,nh,T,T)
+        wei = wei.masked_fill(self.causal_mask[:T,:T] == 0, float('-inf'))
+        wei = wei.softmax(dim=-1)
+        out = wei @ v # (B,nh,T,hs)
+        out = out.transpose(1,2).contiguous().view(B,T,C)
+        return self.c_proj(out)
 
 class MLP(nn.Module):
     def __init__(self, config: GPTConfig):
         super().__init__()
         # TODO: self.c_fc = Linear(C -> 4C), self.gelu = GELU with approximate='tanh' (HF "gelu_new"),
         #       self.c_proj = Linear(4C -> C). All with bias.
-        raise NotImplementedError
+        C = config.n_embd
+        self.c_fc = nn.Linear(C,4*C)
+        self.gelu = nn.GELU(approximate='tanh')
+        self.c_proj = nn.Linear(4*C,C)
+        # TODO (Day 3): mark c_proj for residual-scaled init (same marker as in attention)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """(B, T, C) -> (B, T, 4C) -> GELU -> (B, T, C)"""
-        raise NotImplementedError
-
+        x = self.c_fc(x)
+        x = self.gelu(x)
+        x = self.c_proj(x)
+        return x
 
 class Block(nn.Module):
     """Pre-LN transformer block. Attribute names must be ln_1, attn, ln_2, mlp."""
@@ -73,12 +95,16 @@ class Block(nn.Module):
     def __init__(self, config: GPTConfig):
         super().__init__()
         # TODO: ln_1, attn, ln_2, mlp
-        raise NotImplementedError
+        self.ln_1 = nn.LayerNorm(config.n_embd)
+        self.attn = CausalSelfAttention(config)
+        self.ln_2 = nn.LayerNorm(config.n_embd)
+        self.mlp = MLP(config)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x + attn(ln_1(x)), then x + mlp(ln_2(x))"""
-        raise NotImplementedError
-
+        x = x + self.attn(self.ln_1(x))
+        x = x + self.mlp(self.ln_2(x))
+        return x
 
 class GPT(nn.Module):
     def __init__(self, config: GPTConfig):
@@ -91,7 +117,33 @@ class GPT(nn.Module):
         #           ln_f = final LayerNorm,
         #       ))
         # TODO: self.lm_head = Linear(C -> V, bias=False)
-        # (Weight tying + custom init are Day 3. Leave them out today.)
+        # (Weight tying + custom init: see Day 3 TODOs below.)
+        C = config.n_embd
+        V = config.vocab_size
+        T = config.block_size
+        self.transformer = nn.ModuleDict(dict(
+            wte = nn.Embedding(V,C),
+            wpe = nn.Embedding(T,C),
+            h = nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
+            ln_f = nn.LayerNorm(C)
+        ))
+        self.lm_head = nn.Linear(C,V,bias=False)
+
+        # ---- Day 3 ----
+        # TODO: weight tying. Make wte and lm_head share ONE tensor (a single assignment).
+        #       Q: which side do you assign to, and does the direction matter?
+        # TODO: self.apply(self._init_weights)
+
+    def _init_weights(self, module: nn.Module) -> None:
+        """
+        GPT-2 init, applied to every submodule via self.apply(...):
+          - nn.Linear:    weight ~ N(0, 0.02); if the module has the SCALE_INIT marker,
+                          std *= (2 * n_layer) ** -0.5.  bias -> zeros.
+          - nn.Embedding: weight ~ N(0, 0.02)
+          - LayerNorm:    leave PyTorch defaults (weight 1, bias 0)
+        Q: why 2 * n_layer? (count how many times each block adds into the residual stream)
+        Note: with tying, lm_head and wte are the same tensor, so it gets initialized twice. Fine.
+        """
         raise NotImplementedError
 
     def forward(self, idx: torch.Tensor, targets: torch.Tensor | None = None):
@@ -101,7 +153,21 @@ class GPT(nn.Module):
         Returns (logits (B, T, V), loss scalar or None).
         Positions: torch.arange(T, device=idx.device). Don't forget ln_f before lm_head.
         """
-        raise NotImplementedError
+        B, T = idx.shape
+        assert(T<=self.config.block_size)
+        tok_emb = self.transformer['wte'](idx)
+        pos_emb = self.transformer['wpe'](torch.arange(T,device=idx.device))
+        x = pos_emb + tok_emb
+        for l in self.transformer['h']:
+            x = l(x)
+        x = self.transformer['ln_f'](x)
+        logits = self.lm_head(x)
+        if targets is None:
+            loss = None
+        else:
+            B, T, V = logits.shape
+            loss = F.cross_entropy(logits.view(B*T,V), targets.view(B*T))
+        return logits, loss
 
     @classmethod
     def from_pretrained(cls, model_type: str = "gpt2") -> "GPT":
@@ -133,7 +199,25 @@ class GPT(nn.Module):
         transposed = ("attn.c_attn.weight", "attn.c_proj.weight", "mlp.c_fc.weight", "mlp.c_proj.weight")
 
         # TODO: steps 1-6
-        raise NotImplementedError
+        model = cls(GPTConfig(**cfg))
+        sd = model.state_dict()
+        keys = list(sd.keys())
+        hf = GPT2LMHeadModel.from_pretrained(model_type)
+        sd_hf = hf.state_dict()
+        keys_hf = [k for k in sd_hf if not k.endswith(('.attn.bias', '.attn.masked_bias'))]
+        assert set(keys) == set(keys_hf), (
+            f"Missing in HF: {set(keys) - set(keys_hf)}\n"
+            f"Missing in model: {set(keys_hf) - set(keys)}"
+        )
+        with torch.no_grad():
+            for k in keys_hf:
+                if k.endswith(transposed):
+                    assert sd_hf[k].shape[::-1] == sd[k].shape, k
+                    sd[k].copy_(sd_hf[k].t())
+                else:
+                    assert sd_hf[k].shape == sd[k].shape, k
+                    sd[k].copy_(sd_hf[k])
+        return model
 
 
 if __name__ == "__main__":
