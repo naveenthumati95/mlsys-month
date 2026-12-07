@@ -56,6 +56,10 @@ def test_loss_at_init_near_uniform():
     cfg = GPTConfig(block_size=64, vocab_size=50257, n_layer=2, n_head=4, n_embd=128)
     m = GPT(cfg)
     idx = torch.randint(0, cfg.vocab_size, (4, 32))
-    _, loss = m(idx, idx)
+    targets = torch.randint(0, cfg.vocab_size, (4, 32))  # independent of idx (see note below)
+    _, loss = m(idx, targets)
+    # Note: using targets=idx here gives ~9.8, not 10.8. With tied embeddings the residual stream
+    # still contains the input token's own embedding, and lm_head IS wte, so logit[input token]
+    # = x . e_token is large and positive -> the "predict yourself" task is easy even at init.
     print(f"\n  init loss {loss.item():.3f} vs ln(V) {math.log(cfg.vocab_size):.3f}")
     assert abs(loss.item() - math.log(cfg.vocab_size)) < 0.5

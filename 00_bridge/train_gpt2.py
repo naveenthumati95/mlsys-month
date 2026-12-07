@@ -38,6 +38,7 @@ def get_args():
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--out", default="checkpoints/00_bridge")
     p.add_argument("--device", default=None)
+    p.add_argument("--save_optim", action="store_true", help="also save AdamW state (2x model size on disk)")
     return p.parse_args()
 
 
@@ -66,7 +67,17 @@ def evaluate(model: GPT, val_loader: DataLoaderLite, eval_iters: int, device: st
     TODO: model.eval(); val_loader.reset() (same batches every eval -> comparable numbers);
           loop: next_batch -> .to(device) -> loss.item(); model.train(); return mean.
     """
-    raise NotImplementedError
+    model.eval()
+    val_loader.reset()
+    losses = []
+    for step in range(eval_iters):
+        x, y = val_loader.next_batch()
+        x = x.to(device)
+        y = y.to(device)
+        logits, loss = model(x, y)
+        losses.append(loss.item())
+    model.train()
+    return sum(losses) / len(losses)  # plain float
 
 
 def main():
@@ -78,15 +89,29 @@ def main():
     # ---- model ----
     # TODO: if args.init == "gpt2": model = GPT.from_pretrained("gpt2")
     #       else: model = GPT(GPTConfig(n_layer=..., n_head=..., n_embd=...))   (block_size must be >= args.T)
+    if args.init == "gpt2":
+        model = GPT.from_pretrained("gpt2")
+    else:
+        model = GPT(GPTConfig(n_layer=args.n_layer, n_head=args.n_head, n_embd=args.n_embd))
+    assert model.config.block_size >= args.T
     # TODO: model.to(device); print param count in millions
-    raise NotImplementedError
+    model.to(device)
+    print(f"{sum(p.numel() for p in model.parameters())/1e6:.2f}M params")
 
     # ---- data ----
     # TODO: train_loader / val_loader = DataLoaderLite(args.B, args.T, 'train' / 'val')
+    train_loader = DataLoaderLite(args.B, args.T, 'train')
+    val_loader = DataLoaderLite(args.B, args.T, 'val')
     # TODO: if args.overfit: grab ONE batch now and reuse it every step
+    if args.overfit:
+        x, y = train_loader.next_batch()
+        x = x.to(device)
+        y = y.to(device)
+
 
     # ---- optimizer ----
     # TODO: torch.optim.AdamW(model.parameters(), lr=args.lr)   (fancier optimizer setup is Week 1)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
     # ---- loop ----
     # for step in range(args.steps):
@@ -97,6 +122,27 @@ def main():
     #   TODO: sync(device); dt = time.time() - t0; tok_per_sec = B*T / dt
     #   TODO: print(f"step {step:5d} | loss {loss.item():.4f} | {dt*1000:.0f} ms | {tok_per_sec:,.0f} tok/s")
     #   Hint: the first few steps are slow (warmup); report steady-state tok/s, not step 0.
+    last_val = None
+    tok_per_sec_hist = []
+    for step in range(args.steps):
+        if step % args.eval_interval == 0 or step == args.steps - 1:
+            if not args.overfit:
+                last_val = evaluate(model, val_loader, args.eval_iters, device)
+                print(f"step {step}: val loss = {last_val:.4f}")
+        t0 = time.time()
+        if not args.overfit:
+            x, y = train_loader.next_batch()
+            x = x.to(device)
+            y = y.to(device)
+        logits, loss = model(x, y)
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+        sync(device)
+        dt = time.time() - t0
+        tok_per_sec = args.B*args.T / dt
+        tok_per_sec_hist.append(tok_per_sec)
+        print(f"step {step:5d} | loss {loss.item():.4f} | {dt*1000:.0f} ms | {tok_per_sec:,.0f} tok/s")
 
     # ---- checkpoint ----
     # TODO: os.makedirs(args.out, exist_ok=True)
@@ -104,6 +150,28 @@ def main():
     #                   "config": vars(model.config), "step": args.steps, "val_loss": last_val,
     #                   "args": vars(args)}, f"{args.out}/{run_name}_step{args.steps}.pt")
     #       run_name e.g. f"{args.init}-{args.n_layer}L" ; skip saving in --overfit mode
+    steady = tok_per_sec_hist[10:] or tok_per_sec_hist   # drop warmup steps
+    print(f"steady-state: {sum(steady)/len(steady):,.0f} tok/s (mean over {len(steady)} steps) | final val loss {last_val}")
+
+    if args.overfit:
+        return
+    os.makedirs(args.out, exist_ok=True)
+    cfg = model.config
+    run_name = f"{args.init}-{cfg.n_layer}L-{cfg.n_embd}C"
+    path = os.path.join(args.out, f"{run_name}_step{args.steps}.pt")
+    ckpt = {
+        # raw state_dict keeps wte/lm_head as ONE shared storage on disk (a .cpu() copy per key would
+        # duplicate the token embedding). Load anywhere with torch.load(path, map_location="cpu").
+        "model": model.state_dict(),
+        "config": vars(cfg),          # GPTConfig fields -> GPT(GPTConfig(**ckpt["config"])) to rebuild
+        "step": args.steps,
+        "val_loss": last_val,
+        "args": vars(args),
+    }
+    if args.save_optim:
+        ckpt["optimizer"] = optimizer.state_dict()  # load with map_location if resuming on another device
+    torch.save(ckpt, path)
+    print(f"saved {path} ({os.path.getsize(path)/1e6:.0f} MB)")
 
 
 if __name__ == "__main__":

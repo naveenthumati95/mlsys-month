@@ -23,11 +23,26 @@ class DataLoaderLite:
           5. print once: split, number of tokens, batches per epoch (len // (B*T))
         """
         assert split in ("train", "val")
-        raise NotImplementedError
+        self.B = B
+        self.T = T
+        with open(path, 'r', encoding='utf-8') as f:
+            text = f.read()
+        enc = tiktoken.get_encoding("gpt2")
+        self.tokens = torch.tensor(enc.encode(text), dtype=torch.long)
+        total_tokens = len(self.tokens)
+        cut = int(total_tokens*(1-val_frac))
+        if split == "train":
+            self.tokens = self.tokens[:cut]
+        else:
+            self.tokens = self.tokens[cut:]
+        num_tokens = len(self.tokens)
+        assert num_tokens > B*T+1
+        self.reset()
+        print(f"split = {split}, no of tokens = {num_tokens}, batches per epoch = {num_tokens // (B*T)}")
 
     def reset(self) -> None:
         """Go back to the start of the split (call before every val evaluation so val loss is comparable)."""
-        raise NotImplementedError
+        self.pos = 0
 
     def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
         """
@@ -39,7 +54,15 @@ class DataLoaderLite:
         Then advance self.pos by B*T (not B*T + 1: why?).
         If the NEXT batch wouldn't fit (pos + B*T + 1 > len), reset to 0.
         """
-        raise NotImplementedError
+        B = self.B
+        T = self.T
+        buf = self.tokens[self.pos : self.pos + B*T + 1]
+        x = buf[:-1].view(B,T)
+        y = buf[1:].view(B,T)
+        self.pos += B*T
+        if self.pos + B*T + 1 > len(self.tokens):
+            self.reset()
+        return x, y
 
 
 if __name__ == "__main__":
