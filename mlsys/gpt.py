@@ -58,19 +58,30 @@ class CausalSelfAttention(nn.Module):
           7. transpose back + .contiguous().view            -> (B, T, C)
           8. c_proj
         """
-        B,T,C = x.shape
-        qkv = self.c_attn(x) # (B,T,3*C)
+        B, T, C = x.shape
         nh = self.n_head
-        hs = self.n_embd // self.n_head
-        q = qkv[:,:,:C].view(B,T,nh,hs).transpose(1,2) # (B,nh,T,hs)
-        k = qkv[:,:,C:2*C].view(B,T,nh,hs).transpose(1,2) # same
-        v = qkv[:,:,2*C:].view(B,T,nh,hs).transpose(1,2) # same
-        wei = q @ k.transpose(-2,-1) * hs**-0.5 # (B,nh,T,T)
-        wei = wei.masked_fill(self.causal_mask[:T,:T] == 0, float('-inf'))
-        wei = wei.softmax(dim=-1)
-        out = wei @ v # (B,nh,T,hs)
-        out = out.transpose(1,2).contiguous().view(B,T,C)
-        return self.c_proj(out)
+        hs = C // nh
+        qkv = self.c_attn(x)
+        assert qkv.shape == (B, T, 3 * C), qkv.shape
+        q, k, v = qkv.split(C, dim=2)
+        assert q.shape == k.shape == v.shape == (B, T, C), q.shape
+        q = q.view(B, T, nh, hs).transpose(1, 2)
+        k = k.view(B, T, nh, hs).transpose(1, 2)
+        v = v.view(B, T, nh, hs).transpose(1, 2)
+        assert q.shape == k.shape == v.shape == (B, nh, T, hs), q.shape
+        att = q @ k.transpose(-2, -1) * hs**-0.5
+        assert att.shape == (B, nh, T, T), att.shape
+        mask = self.causal_mask[:T, :T]
+        assert mask.shape == (T, T), mask.shape
+        att = att.masked_fill(mask == 0, float('-inf'))
+        att = att.softmax(dim=-1)
+        y = att @ v
+        assert y.shape == (B, nh, T, hs), y.shape
+        y = y.transpose(1, 2).contiguous().view(B, T, C)
+        assert y.shape == (B, T, C), y.shape
+        y = self.c_proj(y)
+        assert y.shape == (B, T, C), y.shape
+        return y
 
 class MLP(nn.Module):
     def __init__(self, config: GPTConfig):
