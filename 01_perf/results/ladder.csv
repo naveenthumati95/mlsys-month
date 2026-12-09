@@ -1,0 +1,2 @@
+date,commit,device,torch,host,rung,tag,B,T,tf32,amp,compile,attn,vocab,fused_adam,steps,ms_step,tok_s,peak_mem_gb,mfu,final_loss,mflops_tok
+2026-12-09 12:05,faf0718,mps,2.15.0,Mac.lan,0,,4,256,False,none,False,manual,50257,False,20,492.8,2078,4.64,0.3718,6.2397,769.5

@@ -1,0 +1,178 @@
+"""
+Week 1 speedup-ladder harness. One run = warmup steps (untimed) + timed steps -> ONE CSV row.
+
+Run from mlsys-month/:
+  # Day 1 (Mac): rung 0 + the batch sweep for the open question
+  for B in 1 2 4 8; do python 01_perf/bench.py --rung 0 --B $B --T 256 --csv 01_perf/results/mps_batch_sweep.csv; done
+  # Day 2+ (T4 / A100): one rung at a time, same B/T for the whole ladder on a device
+  python 01_perf/bench.py --rung 2 --B 4 --T 1024
+  # any rung, but override one flag (e.g. R3 without compile = R2 + nothing):
+  python 01_perf/bench.py --rung 3 --no-compile --tag "R3 minus compile"
+
+Rungs are cumulative (see RUNGS). Model-side changes go through GPTConfig (attn_impl, vocab_size);
+everything else (precision, compile, optimizer) wraps the model here, so gpt.py's defaults and the HF
+parity test never change.
+
+Day 1: only the rung-0 path (the TODO(Day 1) blocks). The other TODOs carry the day they're for.
+"""
+import argparse
+import contextlib
+
+import torch
+
+from mlsys.data import DataLoaderLite
+from mlsys.gpt import GPT, GPTConfig
+from mlsys.perf import (MemTracker, StepTimer, append_csv, flops_per_token, mfu, peak_flops_for,
+                        pick_device, run_info)
+
+# Cumulative: rung k = rung k-1 + these overrides.  (given: bookkeeping, not a learning target)
+RUNGS = {
+    0: dict(),                                  # fp32 eager, hand-written attention, vocab 50257, plain AdamW
+    1: dict(tf32=True),                         # Day 2: TF32 matmuls (null rung on T4: Turing has no TF32)
+    2: dict(amp="auto"),                        # Day 2: bf16 autocast on Ampere+, fp16 + GradScaler on T4
+    3: dict(compile=True),                      # Day 3
+    4: dict(attn="sdpa"),                       # Day 4
+    5: dict(vocab=50304),                       # Day 4
+    6: dict(fused_adam=True),                   # Day 5
+}
+DEFAULTS = dict(tf32=False, amp="none", compile=False, attn="manual", vocab=50257, fused_adam=False)
+
+
+def get_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--rung", type=int, default=0, choices=sorted(RUNGS))
+    # per-rung flags: default None = "take it from the rung preset"
+    p.add_argument("--tf32", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--amp", choices=["none", "fp16", "bf16", "auto"], default=None)
+    p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--attn", choices=["manual", "sdpa"], default=None)
+    p.add_argument("--vocab", type=int, default=None)
+    p.add_argument("--fused_adam", action=argparse.BooleanOptionalAction, default=None)
+    # model / batch
+    p.add_argument("--n_layer", type=int, default=12)
+    p.add_argument("--n_head", type=int, default=12)
+    p.add_argument("--n_embd", type=int, default=768)
+    p.add_argument("--B", type=int, default=4)
+    p.add_argument("--T", type=int, default=1024)
+    p.add_argument("--lr", type=float, default=3e-4)
+    # measurement
+    p.add_argument("--warmup", type=int, default=10, help="untimed steps (compile + allocator warmup)")
+    p.add_argument("--steps", type=int, default=20, help="timed steps")
+    p.add_argument("--csv", default="01_perf/results/ladder.csv")
+    p.add_argument("--tag", default="", help="free-text note in the CSV row")
+    p.add_argument("--trace", default=None, help="Day 3: write a Chrome trace to this path")
+    p.add_argument("--device", default=None)
+    p.add_argument("--seed", type=int, default=1337)
+    args = p.parse_args()
+
+    # resolve rung presets (cumulative), then explicit flags win
+    cfg = dict(DEFAULTS)
+    for r in range(args.rung + 1):
+        cfg.update(RUNGS[r])
+    for k in DEFAULTS:
+        if getattr(args, k) is not None:
+            cfg[k] = getattr(args, k)
+    for k, v in cfg.items():
+        setattr(args, k, v)
+    return args
+
+
+def resolve_amp(amp: str, device: str) -> tuple[torch.dtype | None, bool]:
+    """
+    -> (autocast dtype or None, use_grad_scaler)
+    TODO (Day 2):
+      'none' -> (None, False)
+      'auto' -> bf16 if torch.cuda.is_bf16_supported() (Ampere+), else fp16
+      'fp16' -> (torch.float16, True)   Q: why does fp16 need a GradScaler and bf16 doesn't?
+      'bf16' -> (torch.bfloat16, False)
+    """
+    if amp == "none":
+        return None, False
+    raise NotImplementedError("Day 2: autocast")
+
+
+def main():
+    args = get_args()
+    device = pick_device(args.device)
+    torch.manual_seed(args.seed)
+    print(f"device {device} | rung {args.rung} | tf32={args.tf32} amp={args.amp} compile={args.compile} "
+          f"attn={args.attn} vocab={args.vocab} fused_adam={args.fused_adam} | B={args.B} T={args.T}")
+
+    # ---- precision knobs ----
+    if args.tf32:
+        # TODO (Day 2): one line. Q: what does "high" mean vs "highest"/"medium"?
+        raise NotImplementedError("Day 2: TF32")
+    amp_dtype, use_scaler = resolve_amp(args.amp, device)
+
+    # ---- model ----
+    # TODO (Day 1): build a SCRATCH-init GPT (no HF download; the ladder measures speed, not quality):
+    #   GPTConfig(block_size=max(1024, args.T), vocab_size=args.vocab, n_layer=..., n_head=..., n_embd=...)
+    #   (Day 4 adds attn_impl=args.attn to GPTConfig; until then assert args.attn == "manual")
+    #   model.to(device); model.train()
+    model = GPT(GPTConfig(block_size=max(1024,args.T), vocab_size=args.vocab, n_layer=args.n_layer, n_head=args.n_head, n_embd=args.n_embd))
+    assert args.attn == "manual"
+    model.to(device)
+    model.train()
+    raw_model = model  # keep a handle to the un-compiled module (Day 3: compile returns a wrapper)
+    if args.compile:
+        raise NotImplementedError("Day 3: model = torch.compile(model)")
+
+    # ---- data + optimizer ----
+    train_loader = DataLoaderLite(args.B, args.T, "train")
+    # TODO (Day 1): plain AdamW(lr=args.lr). Day 5 replaces this with configure_optimizers(fused=...)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    if args.fused_adam:
+        raise NotImplementedError("Day 5: fused AdamW + weight-decay groups")
+    scaler = None  # TODO (Day 2): torch.amp.GradScaler("cuda") if use_scaler
+
+    timer, mem = StepTimer(device), MemTracker(device)
+    total = args.warmup + args.steps
+
+    # ---- loop ----
+    # TODO (Day 1), per step:
+    #   if step == args.warmup: mem.start()          (peak memory over timed steps only)
+    #   timer.start()
+    #   x, y = next batch -> device
+    #   forward under the autocast context (Day 1: contextlib.nullcontext();
+    #       Day 2: torch.autocast(device_type=..., dtype=amp_dtype) when amp_dtype is not None)
+    #   mem.sample()                                  (MPS has no peak counter, see MemTracker)
+    #   zero_grad(set_to_none=True); backward; optimizer.step()   (Day 2: through the scaler if any)
+    #   ms = timer.stop()
+    #   print every step: f"step {step:3d} | loss {loss.item():.4f} | {ms:.0f} ms"  + " (warmup)" if step < warmup
+    #   Q: loss.item() forces a sync. Where in the step is it safe to call without distorting timing?
+    for step in range(total):
+        if step == args.warmup: mem.start()
+        timer.start()
+        x, y = train_loader.next_batch()
+        x = x.to(device)
+        y = y.to(device)
+        with contextlib.nullcontext():
+            logits, loss = model(x, y)
+        mem.sample()
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+        ms = timer.stop()
+        suffix = " (warmup)" if step < args.warmup else ""
+        print(f"step {step:3d} | loss {loss.item():.4f} | {ms:.0f} ms{suffix}")
+
+    # ---- results row (given once the loop works) ----
+    ms = timer.median_ms(skip=args.warmup)
+    tok_s = args.B * args.T / (ms / 1e3)
+    fpt = flops_per_token(raw_model.config.n_layer, raw_model.config.n_embd, raw_model.config.vocab_size, args.T)
+    peak = mem.peak()
+    util = mfu(tok_s, fpt, peak_flops_for(device))
+    row = run_info(device) | {
+        "rung": args.rung, "tag": args.tag, "B": args.B, "T": args.T,
+        "tf32": args.tf32, "amp": args.amp, "compile": args.compile, "attn": args.attn,
+        "vocab": args.vocab, "fused_adam": args.fused_adam, "steps": args.steps,
+        "ms_step": round(ms, 1), "tok_s": round(tok_s), "peak_mem_gb": round(peak / 1e9, 2) if peak else "",
+        "mfu": round(util, 4) if util is not None else "", "final_loss": round(loss.item(), 4),
+        "mflops_tok": round(fpt / 1e6, 1),
+    }
+    print(" | ".join(f"{k}={v}" for k, v in row.items()))
+    append_csv(args.csv, row)
+
+
+if __name__ == "__main__":
+    main()

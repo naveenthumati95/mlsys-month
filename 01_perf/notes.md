@@ -1,0 +1,104 @@
+# Week 1 checkpoints (closed book first, then verify; write the verification result under each)
+
+## 1. FLOPs per training token (124M)
+*Closed book:* per-layer forward matmul FLOPs (c_attn, attn.c_proj, mlp.c_fc, mlp.c_proj), attention FLOPs (QKᵀ, AV), lm_head, embeddings, ×? for fwd+bwd. Formula in L, C, V, T:
+
+**Per layer, forward** (a `(m, k) @ (k, n)` matmul = 2·m·k·n FLOPs; m = B·T tokens):
+
+| op | shapes | FLOPs |
+|---|---|---|
+| attn.c_attn | (B,T,C) @ (C,3C) | 6·BT·C² |
+| attn.c_proj | (B,T,C) @ (C,C) | 2·BT·C² |
+| mlp.c_fc | (B,T,C) @ (C,4C) | 8·BT·C² |
+| mlp.c_proj | (B,T,4C) @ (4C,C) | 8·BT·C² |
+| QKᵀ | (B,nh,T,hs) @ (B,nh,hs,T) | 2·B·nh·T²·hs = 2·BT²·C |
+| AV | (B,nh,T,T) @ (B,nh,T,hs) | 2·BT²·C |
+| **per layer** | | **24·BT·C² + 4·BT²·C** |
+
+**Once:** lm_head (B,T,C) @ (C,V) = 2·BT·CV. Embeddings (wte, wpe) = 0: they're lookups (gathers), not matmuls.
+
+**fwd + bwd = 3 × fwd** (backward = grad wrt inputs + grad wrt weights, each ≈ one forward).
+
+Total per step = 3·[L·(24BTC² + 4BT²C) + 2BTCV] = L·(72BTC² + 12BT²C) + 6BTCV
+
+**FLOPs/token = L·(72C² + 12TC) + 6CV** (divide by B·T)
+
+| | T=256 | T=1024 |
+|---|---|---|
+| FLOPs/token | 769.50 M | 854.44 M |
+| attention term 12·L·T·C | 28.3 M | 113.2 M |
+| attention vs 6N (746.64 M) | +3.8% | +15.2% |
+
+The weight part, 72LC² + 6CV = 741.19 M, is a bit *below* 6N = 746.64 M. See the next question.
+
+**Which params does 6N count that cost no matmul?** wpe (1024·768 = 786,432) plus all biases and LayerNorm params (121,344), so 907,776 params, or 6 × 907,776 ≈ 5.4 MFLOPs/token of "phantom" FLOPs. wte is *not* one of them: it's tied to lm_head, and lm_head is a real matmul (the 6CV term), so wte's params do their work there, counted once.
+
+**What does 6N miss?** Attention scores, QKᵀ and AV (12·L·T·C), because they multiply activations by activations, so no parameters are involved. This term grows with T: 3.8% at T=256, 15% at T=1024.
+
+*Aside:* this counts the full T×T even though the causal mask throws away half of it. That's what our hand-written attention (and the FLOP counter) actually computes. Flash attention skips the masked blocks.
+
+*Verify:* `pytest -q -s tests/test_perf.py` → measured 28.31 MFLOP/tok vs mine 28.31 MFLOP/tok (rel err 0.00%).
+
+*Predicted vs measured (Day 1 on MPS, Day 6 on A100):*
+| device | rung | B×T | predicted ms/step at 100% peak | measured ms/step | MFU | why the gap |
+|---|---|---|---|---|---|---|
+| MPS (M4 10c, 4.3 TF fp32) | R0 | 4×256 | 769.5M × 1024 / 4.3e12 = **183 ms** | **493 ms** | **37%** | ~105 ms/step is fixed cost (optimizer + weight traffic + launch overhead, see §4); even the part that grows with B only reaches ~48% of peak (fp32 matmuls through MPS) |
+| A100 | R0 | 16×1024 | | | | |
+| A100 | R6 | 16×1024 | | | | |
+
+## 2. Arithmetic intensity: 4096² matmul vs GELU (bf16)
+*Closed book:* FLOPs, bytes moved, AI for each. A100 ridge point = peak / bandwidth = … Which is memory-bound and why?
+
+*Verify (Day 2, `roofline_bench.py` on T4):* matmul … TFLOP/s (… % of 65), GELU … GB/s (… % of 320) and … TFLOP/s.
+
+## 3a. Why torch.compile speeds things up (2 sentences)
+
+*Verify (Day 3 traces):* kernels/step eager … → compiled …; fused kernels seen: …; R2→R3: … ms → … ms.
+
+## 3b. Why vocab 50304 beats 50257 (2 sentences)
+
+*Verify (Day 4):* lm_head micro-bench 50257: … ms vs 50304: … ms; R4→R5: … → … ms. 50304 = …, 50257 = …
+
+## 4. Open question: 2,217 tok/s at B=8 vs 812 tok/s at B=4 (MPS)
+*(Written up with Claude on Dec 9 after the sweep, so this one is **not closed book**. Re-explain it from memory in 3 sentences on Day 6.)*
+
+**Step 1: ms/step.** B=4: 1024 / 812 = **1,261 ms**. B=8: 2048 / 2217 = **924 ms**.
+The bigger batch took *less* time per step. Batching efficiency can only make a bigger batch *cheaper per token*, never faster per step (t = a + b·B grows with B). So this rules out every "batch size" explanation. The two runs differed in something other than B.
+
+**Step 2: what differed between the two runs** (commands in `00_bridge/README.md`):
+- B=8: `--init scratch --overfit` (one cached batch, no eval, 200 steps)
+- B=4: `--init gpt2` fine-tune (HF load, real data, eval every 100 steps, 300 steps, lr 1e-4)
+- **They were run at the same time** (two training processes sharing one GPU and 120 GB/s of unified memory bandwidth).
+- Bridge tok/s was a *mean* over steps 10+, not a median, so it's sensitive to slow stretches.
+
+**Step 3: hypothesis.** The B=4 number is the anomaly. It was measured while another training job was competing for the same GPU, so it isn't a property of B=4. Prediction: B=4 run alone should land near the sweep line, ~2,100 tok/s.
+
+**Verify: the sweep** (`results/mps_batch_sweep.csv`, B = 1→8 then 8→1, T=256, R0):
+
+| B | ms/step (up / down) | tok/s | fit a + b·B |
+|---|---|---|---|
+| 1 | 199.5 / 200.5 | ~1,280 | 200 |
+| 2 | 298.2 / 293.9 | ~1,730 | 295 |
+| 4 | 477.4 / 487.6 | ~2,120 | 484 |
+| 8 | 881.9 / 846.5 | ~2,370 | 864 |
+
+- The up and down passes agree within ~4%, so there's no heat slowdown on runs this short.
+- Least-squares fit: **t ≈ 105 ms + 95 ms · B** (residuals < 2%, so it's very linear).
+- Today's B=4 alone = **2,078–2,145 tok/s** (2.6× the Bridge's 812), and today's B=8 ≈ 2,370 ≈ the Bridge's 2,217. ✅ The B=8 Bridge number was roughly honest, and the B=4 one wasn't.
+
+**What a and b are, physically**
+- **b ≈ 95 ms per sequence of 256 tokens** = the work that scales with B (activation matmuls, attention, elementwise ops). One sequence = 769.5 MFLOP/token × 256 = 197 GFLOP → 197 GFLOP / 95 ms ≈ **2.1 TFLOP/s ≈ 48% of the 4.3 TF peak**. That's the marginal efficiency: the best this eager fp32 MPS code does on the compute-bound part.
+- **a ≈ 105 ms** = paid every step regardless of B:
+  - AdamW: reads param, grad, m, v and writes param, m, v ≈ 28 B/param × 124M ≈ 3.5 GB → **~29 ms** at a perfect 120 GB/s (more in practice)
+  - forward/backward weight reads + grad writes ≈ 3 × 4 B × 124M ≈ 1.5 GB → **~12 ms**
+  - the rest (~60 ms): realistic bandwidth < peak, zero_grad, dense wte grad (V × C = 154 MB), plus kernel-launch/Python overhead for ~hundreds of small ops per step (brrr's **overhead** regime)
+- **Throughput ceiling:** tok/s = B·T / (a + b·B) → T / b = 256 / 0.095 ≈ **2,700 tok/s** as B → ∞. B=8 is already at ~88% of it, so bigger batches on this Mac buy little. At small B the fixed `a` dominates (B=1: half the step is overhead).
+
+**Status: verified (see Result below).** The sweep shows the 812 is off the B=4 line, and the re-run alone confirms the parallel-run cause. One loose end: if the two runs overlapped, the B=8 run should have been slowed too, yet it's only ~6% below today's. Either they only partly overlapped, or the run that overlapped with the B=4 fine-tune was the 6L scratch run (2000 steps, ~12 min). Minor: which runs overlapped wasn't pinned down; it doesn't change the conclusion.
+
+**To close it:** re-run the slow command **alone**, laptop plugged in, nothing else running:
+```bash
+HF_HUB_DISABLE_XET=1 python 00_bridge/train_gpt2.py --init gpt2 --B 4 --T 256 --steps 100 --lr 1e-4 --out /tmp/ckpt_check
+```
+(`--steps 100 --out /tmp/...` so it doesn't overwrite the Bridge checkpoint.) Expect ~2,000 tok/s steady. Optional and stronger: run two `bench.py --B 4 --T 256` at once and watch both drop to roughly half.
+Result (Dec 9): **~2,150 tok/s alone** (vs 812 in the Bridge) → on the sweep line (fit predicts 1024 / 0.484 s ≈ 2,115). ✅ **Closed:** the 812 came from two training jobs sharing one GPU and its memory bandwidth, not from B=4.

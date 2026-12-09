@@ -21,8 +21,8 @@ Data: `data/input.txt` (tinyshakespeare, gitignored). HF weights live in `~/.cac
 ## Progress
 | Week | Folder | Status | Headline number |
 |---|---|---|---|
-| Bridge (Dec 1–3) | [00_bridge](00_bridge/) | in progress | HF logits max abs diff: – |
-| 1: where the time goes | 01_perf | – | – |
+| Bridge (Dec 5–8) | [00_bridge](00_bridge/) | done ✅ (`bridge-done`) | HF logits max abs diff 1.1e-4; GPT-2 fine-tune val 3.22 |
+| 1: where the time goes | [01_perf](01_perf/) | Day 1 done (Dec 9) | MPS R0: ~2,100 tok/s at B=4 T=256, MFU 37%; t ≈ 105 ms + 95 ms·B |
 | 2: kernels | 02_kernels | – | – |
 | 3: distributed | 03_distributed | – | – |
 | 4: inference | 04_inference | – | – |
@@ -30,4 +30,4 @@ Data: `data/input.txt` (tinyshakespeare, gitignored). HF weights live in `~/.cac
 ## Environment log
 | Date | Machine | torch | Notes |
 |---|---|---|---|
-| | MacBook (MPS) | | |
+| 2026-12-09 | MacBook Air M4 (10-core GPU, 16 GB) | 2.15.0 | MPS fp32 peak ≈ 4.3 TF, ~120 GB/s |

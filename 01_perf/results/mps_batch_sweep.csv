@@ -1,0 +1,9 @@
+date,commit,device,torch,host,rung,tag,B,T,tf32,amp,compile,attn,vocab,fused_adam,steps,ms_step,tok_s,peak_mem_gb,mfu,final_loss,mflops_tok
+2026-12-09 12:07,faf0718,mps,2.15.0,Mac.lan,0,,1,256,False,none,False,manual,50257,False,20,199.5,1283,3.48,0.2296,6.5762,769.5
+2026-12-09 12:07,faf0718,mps,2.15.0,Mac.lan,0,,2,256,False,none,False,manual,50257,False,20,298.2,1717,3.3,0.3073,6.4136,769.5
+2026-12-09 12:07,faf0718,mps,2.15.0,Mac.lan,0,,4,256,False,none,False,manual,50257,False,20,477.4,2145,4.91,0.3839,6.2397,769.5
+2026-12-09 12:08,faf0718,mps,2.15.0,Mac.lan,0,,8,256,False,none,False,manual,50257,False,20,881.9,2322,6.6,0.4156,6.6235,769.5
+2026-12-09 12:08,faf0718,mps,2.15.0,Mac.lan,0,,8,256,False,none,False,manual,50257,False,20,846.5,2419,6.6,0.433,6.6235,769.5
+2026-12-09 12:09,faf0718,mps,2.15.0,Mac.lan,0,,4,256,False,none,False,manual,50257,False,20,487.6,2100,4.91,0.3758,6.2397,769.5
+2026-12-09 12:09,faf0718,mps,2.15.0,Mac.lan,0,,2,256,False,none,False,manual,50257,False,20,293.9,1742,3.3,0.3118,6.4136,769.5
+2026-12-09 12:09,faf0718,mps,2.15.0,Mac.lan,0,,1,256,False,none,False,manual,50257,False,20,200.5,1277,3.65,0.2285,6.5762,769.5
