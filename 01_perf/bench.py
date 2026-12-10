@@ -99,6 +99,34 @@ def resolve_amp(amp: str, device: str) -> tuple[torch.dtype | None, bool]:
     elif amp == "bf16":
         return torch.bfloat16, False
 
+def make_profiler(trace_path: str | None, device: str):
+    """
+    Day 3: a torch.profiler context for the TIMED steps, or a do-nothing context if no --trace.
+
+    TODO (Day 3):
+      if trace_path is None: return contextlib.nullcontext(None)
+      activities = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if device.startswith("cuda") else [])
+      return torch.profiler.profile(
+          activities=activities,
+          schedule=torch.profiler.schedule(wait=1, warmup=2, active=3),   # skip 1, warm 2, record 3 steps
+          on_trace_ready=lambda p: p.export_chrome_trace(trace_path),
+          record_shapes=True, with_stack=False,
+      )
+    Then in main():
+      - wrap the loop:  with make_profiler(args.trace, device) as prof:
+      - at the END of each step:  if prof is not None: prof.step()
+      - after the loop, if prof is not None: print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=15))
+    Notes:
+      - the profiler adds overhead: a --trace run's ms/step is NOT a ladder number. Use --csv /tmp/trace.csv for it.
+      - open the .json in https://ui.perfetto.dev (drag & drop). Look at the GPU stream: kernel names, gaps, how many
+        kernels per step. Wrap regions with torch.profiler.record_function("forward") etc. to label them.
+      - keep traces in 01_perf/traces/ (gitignored); they can be 100+ MB.
+    """
+    if trace_path is None:
+        return contextlib.nullcontext(None)
+    raise NotImplementedError("Day 3: profiler")
+
+
 def main():
     args = get_args()
     device = pick_device(args.device)
@@ -123,6 +151,9 @@ def main():
     model.train()
     raw_model = model  # keep a handle to the un-compiled module (Day 3: compile returns a wrapper)
     if args.compile:
+        # TODO (Day 3): model = torch.compile(model)
+        #   - the first 1-2 steps compile (can take ~1 min on a T4): that's why --warmup exists. Print warmup ms.
+        #   - Q: why compile AFTER .to(device)? Why does raw_model still matter (config, state_dict)?
         raise NotImplementedError("Day 3: model = torch.compile(model)")
 
     # ---- data + optimizer ----
