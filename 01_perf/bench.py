@@ -89,10 +89,11 @@ def resolve_amp(amp: str, device: str) -> tuple[torch.dtype | None, bool]:
     if amp == "none":
         return None, False
     elif amp == "auto":
-        if torch.cuda.is_bf16_supported():
+        # Real bf16 hardware = Ampere+ (sm80). Don't use torch.cuda.is_bf16_supported(): newer torch
+        # returns True on a T4 too (emulated bf16, slow), which would skip fp16 + GradScaler.
+        if torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0):
             return torch.bfloat16, False
-        else:
-            return torch.float16, True
+        return torch.float16, True
     elif amp == "fp16":
         return torch.float16, True
     elif amp == "bf16":
