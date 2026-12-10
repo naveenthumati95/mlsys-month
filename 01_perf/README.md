@@ -22,10 +22,22 @@ Rungs are cumulative: R0 fp32 eager → R1 TF32 → R2 autocast (bf16, or fp16+G
 | 8 | 881.9 / 846.5 | 2,322 / 2,419 | ~6.6 GB | 42% |
 Fit: `t ≈ a + b·B` with **a ≈ 105 ms** (fixed per step: optimizer + weight traffic + launch overhead), **b ≈ 95 ms per sequence** (≈ 2.1 TFLOP/s ≈ 48% of 4.3 TF). Ceiling ≈ T/b ≈ 2,700 tok/s. The Bridge's 812 tok/s at B=4 is off this line (see notes §4). MacBook Air M4 10-core GPU, torch 2.15, commit faf0718 + uncommitted Week 1 files.
 
-### Ladder: T4 (B=?, T=1024)
-| Rung | change | ms/step | tok/s | peak mem | MFU (vs 65 TF) | final loss |
-|---|---|---|---|---|---|---|
-| R0 | fp32 eager | | | | | |
+### Ladder: T4 (B=4, T=1024), Colab, torch 2.14.1
+B=4 is the max for R0: 9.7 GB peak, and B=8 would need ~19 GB.
+| Rung | change | ms/step | tok/s | peak mem | MFU (vs 65 TF) | speedup vs R0 | final loss |
+|---|---|---|---|---|---|---|---|
+| R0 | fp32 eager | 1,145 | 3,576 | 9.74 GB | 4.7% | 1.00× | 6.5045 |
+| R1 | + TF32 (null on T4) | 1,189 | 3,446 | 9.74 GB | 4.5% | 0.96× | 6.5045 |
+| R2 | + fp16 autocast + GradScaler | **479** | **8,551** | 9.43 GB | 11.2% | **2.39×** | 6.5045 |
+| R0 again | drift check | 1,245 | 3,289 | 9.74 GB | 4.3% | — | 6.5045 |
+Drift: the second R0 run was 8.7% slower (T4 power/thermal limits or shared host) → trust ratios more than absolute numbers. R2/R0 = 2.4–2.6×.
+
+### Roofline: 4096² matmul vs tanh-GELU
+| device | dtype | matmul TFLOP/s (% peak) | GELU GB/s (% BW) | GELU TFLOP/s |
+|---|---|---|---|---|
+| M4 Air (MPS) | fp32 | 2.95 (69% of 4.3) | 92 (77% of 120) | 0.13 |
+| T4 | fp16 | 25.8 (40% of 65) | 242 (75% of 320) | 0.66 |
+| T4 | fp32 | 4.34 (54% of 8.1) | 236 (74% of 320) | 0.32 |
 
 MPS baseline (B=4, T=256, R0, Dec 9): 492.8 ms/step, 2,078 tok/s, ~4.6 GB, MFU 37% vs 4.3 TF fp32.
 
@@ -38,9 +50,15 @@ MPS baseline (B=4, T=256, R0, Dec 9): 492.8 ms/step, 2,078 tok/s, ~4.6 GB, MFU 3
 - `traces/` (gitignored). Eager vs compiled comparison: kernels/step, % GEMM time, GPU idle gaps → write the numbers here on Day 3.
 
 ## Day log
+- **Day 2 (Dec 9–10, Mac + Colab T4):** roofline bench (checkpoint 2 verified), precision rungs R0–R2 on T4. **fp16 autocast = 2.4× on T4**; TF32 is a null rung there.
 - **Day 1 (Dec 8–9, Mac):** `mlsys/perf.py` (StepTimer, flops_per_token, mfu, MemTracker), `tests/test_perf.py`, `bench.py` rung 0, MPS B sweep. Checkpoint 1 (FLOPs/token) closed book ✅, checkpoint 4 (B=4 vs B=8) explained + verified ✅. **Real MPS baseline: ~2,100 tok/s at B=4, T=256 (not 812).**
 
 ## Gotchas hit
+- Day 2: `torch.autocast(device_type, dtype=None)` does **not** disable autocast. It enables it with the default dtype (fp16 on CUDA and MPS), so "fp32" R0 would really be fp16. Use `enabled=amp_dtype is not None`.
+- Day 2: `torch.cuda.is_bf16_supported()` returns **True on a T4** (it counts slow emulated bf16). Pick bf16 by compute capability ≥ (8, 0) instead, otherwise the T4 runs emulated bf16 with no GradScaler.
+- Day 2: TF32 (R1) does nothing on a T4: Turing has no TF32 tensor cores, and fp32 matmuls stay on the plain fp32 units (8.1 TF peak). R1 ≈ R0 is the expected result.
+- Day 2: fp16 autocast barely cut peak memory (9.74 → 9.43 GB). Master weights + Adam states stay fp32, autocast runs softmax and cross-entropy in fp32, so the big (B,nh,T,T) attention tensors and the (B·T, V) logits are still fp32-sized.
+- Day 2: GELU takes ~2× longer in fp32 than fp16 at the *same* GB/s (236 vs 242) → its time tracks bytes, not FLOPs = memory-bound. The matmul jumps 6× from fp32 → fp16 = compute-bound (tensor cores).
 - Day 1: the Bridge's "812 tok/s at B=4" was two training jobs running at once on one GPU. Alone it's ~2,150 tok/s. Never benchmark with anything else on the GPU; one process at a time.
 - Day 1: a bigger batch can never make a *step* faster (t = a + b·B). If it looks like it did, the runs differ in something else. Always convert tok/s → ms/step before comparing.
 - Day 1: `torch.optim.AdamW(lr=...)` without `model.parameters()` → TypeError. Easy to drop when rewriting from memory.

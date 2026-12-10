@@ -1,2 +1,6 @@
 date,commit,device,torch,host,rung,tag,B,T,tf32,amp,compile,attn,vocab,fused_adam,steps,ms_step,tok_s,peak_mem_gb,mfu,final_loss,mflops_tok
 2026-12-09 12:05,faf0718,mps,2.15.0,Mac.lan,0,,4,256,False,none,False,manual,50257,False,20,492.8,2078,4.64,0.3718,6.2397,769.5
+2026-12-10 11:52,f5c580d-dirty,Tesla T4,2.14.1+cu130,f5927543fcbe,0,T4 day2,4,1024,False,none,False,manual,50257,False,20,1145.3,3576,9.74,0.047,6.5045,854.4
+2026-12-10 11:53,f5c580d-dirty,Tesla T4,2.14.1+cu130,f5927543fcbe,1,T4 day2,4,1024,True,none,False,manual,50257,False,20,1188.6,3446,9.74,0.0453,6.5045,854.4
+2026-12-10 11:53,f5c580d-dirty,Tesla T4,2.14.1+cu130,f5927543fcbe,2,T4 day2,4,1024,True,auto,False,manual,50257,False,20,479.0,8551,9.43,0.1124,6.5045,854.4
+2026-12-10 11:54,f5c580d-dirty,Tesla T4,2.14.1+cu130,f5927543fcbe,0,T4 day2 R0 again (drift check),4,1024,False,none,False,manual,50257,False,20,1245.4,3289,9.74,0.0432,6.5045,854.4

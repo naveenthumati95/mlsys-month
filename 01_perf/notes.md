@@ -57,7 +57,13 @@ A100 ridge point = 153.
 
 GELU is memory-bound because it's AI < ridge point, intuitively we are not using each loaded byte much.
 
-*Verify (Day 2, `roofline_bench.py` on T4):* matmul … TFLOP/s (… % of 65), GELU … GB/s (… % of 320) and … TFLOP/s.
+Matmul: AI = 1365 ≫ 153 → **compute-bound**. A matmul's AI grows with n (≈ n/3 at 2 bytes/element) because every loaded element gets reused n times; GELU's AI is constant (a few FLOPs per 4 bytes) whatever the size. T4 ridge point = 65e12 / 320e9 ≈ 203, same verdict.
+
+*Verify (Day 2, `roofline_bench.py`):*
+- T4 fp16: matmul **25.8 TFLOP/s (40% of 65)**, 5.9% of bandwidth → compute-bound ✅. GELU **242 GB/s (75% of 320)** at 0.66 TFLOP/s (1% of peak) → memory-bound ✅.
+- T4 fp32: matmul 4.34 TF (54% of 8.1, no tensor cores). GELU 236 GB/s: same bandwidth, ~2× the time of fp16 → GELU's time tracks bytes, not FLOPs.
+- Mac (M4, fp32): matmul 2.95 TF (69% of 4.3), GELU 92 GB/s (77% of 120). Same picture.
+- Why the T4 matmul reaches only ~40% of its peak: the 65 TF is a spec-sheet number at boost clock, and the 70 W T4 lowers its clocks under sustained tensor-core load.
 
 ## 3a. Why torch.compile speeds things up (2 sentences)
 
