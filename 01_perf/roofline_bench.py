@@ -39,7 +39,15 @@ def time_op(fn, device: str, warmup: int = 5, iters: int = 20) -> float:
     Q: why time `iters` calls in one window instead of syncing around each call like StepTimer?
        (hint: how long does ONE GELU on a 4096² tensor take vs. the cost of a sync?)
     """
-    raise NotImplementedError
+    for _ in range(warmup):
+        fn()
+    sync(device)
+    start = time.perf_counter()
+    for _ in range(iters):
+        fn()
+    sync(device)
+    end = time.perf_counter()
+    return (end - start) / iters
 
 
 def matmul_cost(n: int, bytes_per_el: int) -> tuple[float, float]:
@@ -47,7 +55,9 @@ def matmul_cost(n: int, bytes_per_el: int) -> tuple[float, float]:
     (FLOPs, bytes moved) for C = A @ B with A, B, C all (n, n).
     TODO: FLOPs = ?   bytes = read A + read B + write C (assume each touched exactly once: the ideal case)
     """
-    raise NotImplementedError
+    FLOPs = 2 * n**3
+    bytes = bytes_per_el * (3 * n**2)
+    return FLOPs, bytes
 
 
 def gelu_cost(n: int, bytes_per_el: int) -> tuple[float, float]:
@@ -57,7 +67,9 @@ def gelu_cost(n: int, bytes_per_el: int) -> tuple[float, float]:
           0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3)))  (call tanh ~ a handful; any honest estimate
           in the 10–20 range is fine; the conclusion doesn't depend on it, check that it doesn't)
     """
-    raise NotImplementedError
+    FLOPs = 11 * n**2
+    bytes = bytes_per_el * (2 * n**2)
+    return FLOPs, bytes
 
 
 def main():
@@ -90,7 +102,46 @@ def main():
         #       Print one line per op, then append a CSV row:
         #       append_csv(args.csv, info | {"op": name, "n": n, "dtype": str(dtype), "ms": ..., "tflops": ...,
         #                                    "gbps": ..., "ai": ..., "pct_peak_flops": ..., "pct_peak_bw": ...})
-        raise NotImplementedError
+        ach_flops = flops / s
+        ach_bw = nbytes / s
+        ai = flops / nbytes
+
+        tflops = ach_flops / 1e12
+        gbps = ach_bw / 1e9
+
+        pct_peak_flops = (
+            ach_flops / peak_flops * 100 if peak_flops else None
+        )
+        pct_peak_bw = (
+            ach_bw / peak_bw * 100 if peak_bw else None
+        )
+
+        print(
+            f"{name:8s} | "
+            f"{s * 1e3:8.3f} ms | "
+            f"{tflops:8.3f} TFLOP/s | "
+            f"{gbps:8.2f} GB/s | "
+            f"AI {ai:8.2f} FLOP/byte | "
+            f"Peak compute: {pct_peak_flops:.1f}% | "
+            f"Peak BW: {pct_peak_bw:.1f}%"
+            if pct_peak_flops is not None
+            else f"{name}: {s*1e3:.3f} ms, {tflops:.3f} TFLOP/s, {gbps:.2f} GB/s, AI={ai:.2f}"
+        )
+
+        append_csv(
+            args.csv,
+            info | {
+                "op": name,
+                "n": n,
+                "dtype": str(dtype),
+                "ms": s * 1e3,
+                "tflops": tflops,
+                "gbps": gbps,
+                "ai": ai,
+                "pct_peak_flops": pct_peak_flops,
+                "pct_peak_bw": pct_peak_bw,
+            },
+        )
 
     # ✅ check yourself: the matmul should report a big % of peak FLOP/s and a small % of bandwidth;
     #    GELU the opposite. If GELU shows >100% of bandwidth, your bytes or your timing is wrong.

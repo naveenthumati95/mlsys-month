@@ -88,8 +88,15 @@ def resolve_amp(amp: str, device: str) -> tuple[torch.dtype | None, bool]:
     """
     if amp == "none":
         return None, False
-    raise NotImplementedError("Day 2: autocast")
-
+    elif amp == "auto":
+        if torch.cuda.is_bf16_supported():
+            return torch.bfloat16, False
+        else:
+            return torch.float16, True
+    elif amp == "fp16":
+        return torch.float16, True
+    elif amp == "bf16":
+        return torch.bfloat16, False
 
 def main():
     args = get_args()
@@ -101,7 +108,7 @@ def main():
     # ---- precision knobs ----
     if args.tf32:
         # TODO (Day 2): one line. Q: what does "high" mean vs "highest"/"medium"?
-        raise NotImplementedError("Day 2: TF32")
+        torch.set_float32_matmul_precision("high")
     amp_dtype, use_scaler = resolve_amp(args.amp, device)
 
     # ---- model ----
@@ -123,7 +130,7 @@ def main():
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     if args.fused_adam:
         raise NotImplementedError("Day 5: fused AdamW + weight-decay groups")
-    scaler = None  # TODO (Day 2): torch.amp.GradScaler("cuda") if use_scaler
+    scaler = torch.amp.GradScaler("cuda") if use_scaler else None  # TODO (Day 2): torch.amp.GradScaler("cuda") if use_scaler
 
     timer, mem = StepTimer(device), MemTracker(device)
     total = args.warmup + args.steps
@@ -146,12 +153,17 @@ def main():
         x, y = train_loader.next_batch()
         x = x.to(device)
         y = y.to(device)
-        with contextlib.nullcontext():
+        with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype, enabled=amp_dtype is not None):
             logits, loss = model(x, y)
         mem.sample()
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        optimizer.step()
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            optimizer.step()
         ms = timer.stop()
         suffix = " (warmup)" if step < args.warmup else ""
         print(f"step {step:3d} | loss {loss.item():.4f} | {ms:.0f} ms{suffix}")

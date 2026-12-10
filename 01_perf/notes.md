@@ -49,6 +49,14 @@ The weight part, 72LC² + 6CV = 741.19 M, is a bit *below* 6N = 746.64 M. See th
 ## 2. Arithmetic intensity: 4096² matmul vs GELU (bf16)
 *Closed book:* FLOPs, bytes moved, AI for each. A100 ridge point = peak / bandwidth = … Which is memory-bound and why?
 
+- For matmul : FLOPs = 137.44 BFLOPs, bytes moved = 100.66 MB, AI = 1365.3.
+
+- For GELU : FLOPs = 117.44 MFLOPs, bytes moved = 67.11 MB, AI = 1.75.
+
+A100 ridge point = 153.
+
+GELU is memory-bound because it's AI < ridge point, intuitively we are not using each loaded byte much.
+
 *Verify (Day 2, `roofline_bench.py` on T4):* matmul … TFLOP/s (… % of 65), GELU … GB/s (… % of 320) and … TFLOP/s.
 
 ## 3a. Why torch.compile speeds things up (2 sentences)
