@@ -17,6 +17,7 @@ Day 1: only the rung-0 path (the TODO(Day 1) blocks). The other TODOs carry the 
 """
 import argparse
 import contextlib
+import os
 
 import torch
 
@@ -99,11 +100,11 @@ def resolve_amp(amp: str, device: str) -> tuple[torch.dtype | None, bool]:
     elif amp == "bf16":
         return torch.bfloat16, False
 
-def make_profiler(trace_path: str | None, device: str):
+def make_profiler(trace_path: str | None, device: str, skip_first: int = 0):
     """
     Day 3: a torch.profiler context for the TIMED steps, or a do-nothing context if no --trace.
+    (Written for you after the Dec 11 theory-first switch. Read it against Lecture 1; the original sketch:)
 
-    TODO (Day 3):
       if trace_path is None: return contextlib.nullcontext(None)
       activities = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if device.startswith("cuda") else [])
       return torch.profiler.profile(
@@ -124,7 +125,20 @@ def make_profiler(trace_path: str | None, device: str):
     """
     if trace_path is None:
         return contextlib.nullcontext(None)
-    raise NotImplementedError("Day 3: profiler")
+    from torch.profiler import ProfilerActivity, profile, schedule
+    activities = [ProfilerActivity.CPU]                     # CPU side: Python -> aten ops -> cudaLaunchKernel
+    if device.startswith("cuda"):
+        activities.append(ProfilerActivity.CUDA)            # GPU side: the kernels themselves (CUPTI)
+    os.makedirs(os.path.dirname(trace_path) or ".", exist_ok=True)
+    return profile(
+        activities=activities,
+        # skip the untimed warmup steps (compile, allocator growth), wait 1, 1 profiler-warmup step
+        # (profiler start-up cost lands here), then RECORD 3 steps -> needs --steps >= 5.
+        # (wait=0 silently records nothing in torch 2.14/2.15, hence wait=1; repeat=1 = one cycle, so the table keeps its events)
+        schedule=schedule(skip_first=skip_first, wait=1, warmup=1, active=3, repeat=1),
+        on_trace_ready=lambda p: p.export_chrome_trace(trace_path),   # the .json you open in Perfetto
+        record_shapes=True,                                  # tensor shapes per op: lets you spot the big ones
+    )
 
 
 def main():
@@ -179,26 +193,37 @@ def main():
     #   ms = timer.stop()
     #   print every step: f"step {step:3d} | loss {loss.item():.4f} | {ms:.0f} ms"  + " (warmup)" if step < warmup
     #   Q: loss.item() forces a sync. Where in the step is it safe to call without distorting timing?
-    for step in range(total):
-        if step == args.warmup: mem.start()
-        timer.start()
-        x, y = train_loader.next_batch()
-        x = x.to(device)
-        y = y.to(device)
-        with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype, enabled=amp_dtype is not None):
-            logits, loss = model(x, y)
-        mem.sample()
-        optimizer.zero_grad(set_to_none=True)
-        if scaler is not None:
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            loss.backward()
-            optimizer.step()
-        ms = timer.stop()
-        suffix = " (warmup)" if step < args.warmup else ""
-        print(f"step {step:3d} | loss {loss.item():.4f} | {ms:.0f} ms{suffix}")
+    # Day 3: the profiler wraps the whole loop; it's a no-op context unless --trace is given.
+    # A traced run is slower (profiler overhead), so its CSV row is NOT a ladder number: use --csv /tmp/trace.csv.
+    with make_profiler(args.trace, device, skip_first=args.warmup) as prof:
+        for step in range(total):
+            if step == args.warmup: mem.start()
+            timer.start()
+            x, y = train_loader.next_batch()
+            x = x.to(device)
+            y = y.to(device)
+            # TODO (Day 3, you): label regions so they show up as named blocks in the trace, e.g.
+            #   with torch.profiler.record_function("forward"):   ... same for "backward" and "optimizer"
+            with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype, enabled=amp_dtype is not None):
+                logits, loss = model(x, y)
+            mem.sample()
+            optimizer.zero_grad(set_to_none=True)
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                optimizer.step()
+            ms = timer.stop()
+            suffix = " (warmup)" if step < args.warmup else ""
+            print(f"step {step:3d} | loss {loss.item():.4f} | {ms:.0f} ms{suffix}")
+            if prof is not None:
+                prof.step()                       # tells the profiler schedule one step has finished
+    if prof is not None:
+        sort_key = "cuda_time_total" if device.startswith("cuda") else "cpu_time_total"
+        print(prof.key_averages().table(sort_by=sort_key, row_limit=20))
+        print(f"[trace] wrote {args.trace}  -> drag it into https://ui.perfetto.dev")
 
     # ---- results row (given once the loop works) ----
     ms = timer.median_ms(skip=args.warmup)
