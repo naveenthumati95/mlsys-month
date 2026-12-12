@@ -66,6 +66,10 @@ Matmul: AI = 1365 ≫ 153 → **compute-bound**. A matmul's AI grows with n (≈
 - Why the T4 matmul reaches only ~40% of its peak: the 65 TF is a spec-sheet number at boost clock, and the 70 W T4 lowers its clocks under sustained tensor-core load.
 
 ## 3a. Why torch.compile speeds things up (2 sentences)
+*(Written by Claude on Dec 12, so this is **not closed book**. Re-explain it from memory on Day 6.)*
+
+torch.compile fuses chains of memory-bound elementwise ops into single Triton kernels, so intermediates stay in registers instead of making round trips to HBM. That cuts the bytes moved, while matmuls stay on cuBLAS unchanged. In this run it took non-GEMM time from 297 to 144 ms/step (1.53× overall); it also cuts launch overhead, which matters more at small batch.
+
 
 *Verify (Day 3 traces):* kernels/step eager … → compiled …; fused kernels seen: …; R2→R3: … ms → … ms.
 
@@ -83,6 +87,24 @@ Matmul: AI = 1365 ≫ 153 → **compute-bound**. A matmul's AI grows with n (≈
 - Peak memory went from 9.43 to 6.96 GB, since fused kernels don't save the intermediate tensors.
 - Trace step times (456–461 ms and 300–304 ms) are close to the untraced ones, so profiler overhead is small here.
 - The earlier kernels/step count of 5,428 / 1,543 didn't match the kernel events in the traces (it was probably counting another event type), so it's been replaced.
+
+## Day 3 theory notes: understanding checks
+*(Written by Claude on Dec 12, so these are **not closed book**. Cover each answer, try it yourself, then peek. Q7 = checkpoint 3a above.)*
+
+**1. Why doesn't an elementwise op's runtime depend on its FLOPs?** It does ~1 FLOP per element but has to move every element through HBM. A T4 can do ~65 TFLOP/s in fp16 but only moves ~320 GB/s, so the op waits on memory, not math. Runtime ≈ bytes / bandwidth (see §2: GELU at the same GB/s in fp32 and fp16).
+
+**2. Tanh-GELU: kernels and bytes, eager vs fused.** Written out by hand, `0.5·x·(1 + tanh(√(2/π)·(x + 0.044715·x³)))` is ~8 kernels (pow, mul, add, mul, tanh, add, mul, mul). Each one reads and writes the full tensor in HBM. A (4, 1024, 3072) fp16 tensor = 12.6M elements × 2 B ≈ **25 MB**. ~8 kernels × ~2–3 tensor passes each ≈ **400–600 MB**. Fused, it's 1 kernel that reads 25 MB and writes 25 MB = **~50 MB**, about 10× fewer bytes for the same FLOPs.
+- *Footnote (our model):* `gpt.py` uses `nn.GELU(approximate='tanh')`, which is already one native kernel in eager. So in our trace, compile's big fusions are elsewhere: the top Triton kernels are the attention chain (scale + mask + softmax + cast, `triton_per_fused__softmax_..._masked_fill_mul`) in forward and backward.
+
+**3. Why doesn't compile speed up the matmuls?** Inductor hands matmuls to cuBLAS/CUTLASS, which are already compute-bound and near their practical peak. There's nothing to fuse away. *Data:* GEMM time ≈ 154 ms/step in both R2 and R3.
+
+**4. What's a graph break, and why does it cost?** Dynamo hits Python it can't trace (a print, `.item()`, data-dependent control flow, an unsupported library call), so it splits the graph and runs that part in eager. There's no fusion across the break, launches go up, and tensors get written to HBM at the boundary. Plus Python overhead comes back between graphs.
+
+**5. Why is the first compiled step slow, and what causes recompiles?** Step 1 does Dynamo capture, AOTAutograd tracing (for the backward too) and Inductor codegen, and it compiles the Triton kernels, which takes tens of seconds. Compiled code is guarded on shapes, dtypes and some Python values. A new shape (a different B or T, or a short last batch) or a failed guard triggers a recompile.
+
+**6. Is eager R2 at B=4, T=1024 overhead-bound? What about B=1, T=64?** **No.** The trace shows the GPU idle only ~1% of the time, so kernels are long enough to hide launch cost. At B=1, T=64 each kernel runs for only a few µs, shorter than the ~5–20 µs it takes to launch one. The GPU row would be **mostly white gaps** with thin slivers, and ms/step would barely change as B grows (pure fixed cost `a`, like the MPS fit in §4).
+
+**7.** See checkpoint 3a above.
 
 ## 3b. Why vocab 50304 beats 50257 (2 sentences)
 
