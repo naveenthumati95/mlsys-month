@@ -30,7 +30,9 @@ B=4 is the max for R0: 9.7 GB peak, and B=8 would need ~19 GB.
 | R1 | + TF32 (null on T4) | 1,189 | 3,446 | 9.74 GB | 4.5% | 0.96× | 6.5045 |
 | R2 | + fp16 autocast + GradScaler | **479** | **8,551** | 9.43 GB | 11.2% | **2.39×** | 6.5045 |
 | R0 again | drift check | 1,245 | 3,289 | 9.74 GB | 4.3% | — | 6.5045 |
-Drift: the second R0 run was 8.7% slower (T4 power/thermal limits or shared host) → trust ratios more than absolute numbers. R2/R0 = 2.4–2.6×.
+| R3 | + torch.compile (Dec 12) | **301** | **13,606** | 6.96 GB | 17.9% | **3.80×** | 6.5045 |
+| R2 again | drift check (Dec 12) | 461 | 8,885 | 9.43 GB | 11.7% | 2.48× | 6.5045 |
+Drift: the second R0 run was 8.7% slower (T4 power/thermal limits or shared host) → trust ratios more than absolute numbers. R2/R0 = 2.4–2.6×. R3/R2 = 1.53× (vs the same-session R2 at 461 ms; 1.59× vs Day 2's 479).
 
 ### Roofline: 4096² matmul vs tanh-GELU
 | device | dtype | matmul TFLOP/s (% peak) | GELU GB/s (% BW) | GELU TFLOP/s |
@@ -47,13 +49,24 @@ MPS baseline (B=4, T=256, R0, Dec 9): 492.8 ms/step, 2,078 tok/s, ~4.6 GB, MFU 3
 | R0 | fp32 eager | | | | | |
 
 ## Traces
-- `traces/` (gitignored). Eager vs compiled comparison: kernels/step, % GEMM time, GPU idle gaps → write the numbers here on Day 3.
+- `traces/` (gitignored). Day 3 traces are in `~/Downloads/day3 (1)/` (`t4_r2_eager.json`, `t4_r3_compiled.json`).
+
+| T4, B=4, T=1024 | kernels/step | GEMM % of GPU time | GEMM ms/step | non-GEMM ms/step | GPU idle % |
+|---|---|---|---|---|---|
+| R2 eager | 945 | 34.2% | ~154 | ~297 | 1.1% |
+| R3 compiled | 722 (485 Triton) | 51.5% | ~153 | ~144 | 1.6% |
+
+Compile leaves the GEMMs alone and halves everything else through fusion. The GPU is never idle, so this is about bytes, not launch overhead (details in notes §3a).
 
 ## Day log
+- **Day 3 (Dec 11–12, Colab T4):** profiler wired into `bench.py`, `torch.compile` + `record_function` labels, R2 vs R3 traces. **R3 compile = 1.53× over R2 (301 ms, 3.8× over R0)**. GEMM time unchanged, non-GEMM time halved, GPU idle ≈ 1%.
 - **Day 2 (Dec 9–10, Mac + Colab T4):** roofline bench (checkpoint 2 verified), precision rungs R0–R2 on T4. **fp16 autocast = 2.4× on T4**; TF32 is a null rung there.
 - **Day 1 (Dec 8–9, Mac):** `mlsys/perf.py` (StepTimer, flops_per_token, mfu, MemTracker), `tests/test_perf.py`, `bench.py` rung 0, MPS B sweep. Checkpoint 1 (FLOPs/token) closed book ✅, checkpoint 4 (B=4 vs B=8) explained + verified ✅. **Real MPS baseline: ~2,100 tok/s at B=4, T=256 (not 812).**
 
 ## Gotchas hit
+- Day 3: count kernels only from trace events with `cat == "kernel"`. Counting every slice on the GPU-side rows (or CPU ops) gives numbers 3–6× too big.
+- Day 3: at B=4, T=1024 eager R2 is **not** overhead-bound (GPU idle ~1%), so compile's win comes from fusion cutting HBM traffic, not from fewer launch gaps. AdamW's `multi_tensor_apply` (~46 ms/step) is untouched by compile (Day 5 target).
+- Day 3: profiler `schedule(wait=0, ...)` silently records nothing in torch 2.14/2.15; use wait=1. A `--trace` run's step times stayed within ~1% of untraced ones here, but still keep trace rows out of the ladder.
 - Day 2: `torch.autocast(device_type, dtype=None)` does **not** disable autocast. It enables it with the default dtype (fp16 on CUDA and MPS), so "fp32" R0 would really be fp16. Use `enabled=amp_dtype is not None`.
 - Day 2: `torch.cuda.is_bf16_supported()` returns **True on a T4** (it counts slow emulated bf16). Pick bf16 by compute capability ≥ (8, 0) instead, otherwise the T4 runs emulated bf16 with no GradScaler.
 - Day 2: TF32 (R1) does nothing on a T4: Turing has no TF32 tensor cores, and fp32 matmuls stay on the plain fp32 units (8.1 TF peak). R1 ≈ R0 is the expected result.

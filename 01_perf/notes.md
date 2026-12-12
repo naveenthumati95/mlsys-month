@@ -69,6 +69,21 @@ Matmul: AI = 1365 ≫ 153 → **compute-bound**. A matmul's AI grows with n (≈
 
 *Verify (Day 3 traces):* kernels/step eager … → compiled …; fused kernels seen: …; R2→R3: … ms → … ms.
 
+**Day 3 measurements (T4, B=4 T=1024)**: computed by Claude from `t4_r2_eager.json` / `t4_r3_compiled.json` (3 recorded steps each, GPU events = kernel + memcpy + memset, GEMM = kernel names with gemm/cutlass/xmma). ms/step comes from the untraced Day 3 rows in `results/ladder.csv`.
+
+| run | kernels/step | GEMM % of GPU time | GPU idle % | ms/step |
+|---|---|---|---|---|
+| R2 eager | 945 | 34.2% (≈154 ms) | 1.1% | **461** (drift re-run; Day 2: 479) |
+| R3 compiled | 722 (485 of them Triton) | 51.5% (≈153 ms) | 1.6% | **301** |
+| R2 → R3 | 1.3× fewer | GEMM time unchanged | both ≈ 0 | **1.53× faster** |
+
+- GEMM time stays at ~154 ms/step, so compile didn't touch the matmuls (they still run on cuBLAS/CUTLASS). All the gain is in non-GEMM GPU time: **297 → 144 ms/step**. That's fusion: fewer HBM round trips, e.g. `triton_per_fused__softmax_..._masked_fill_mul` = scale + mask + softmax in one kernel.
+- GPU idle is ~1% in both runs, so at B=4, T=1024 the T4 is **not overhead-bound**. Compile wins by moving fewer bytes, not by hiding launch gaps.
+- AdamW (`multi_tensor_apply_kernel`) takes ~46 ms/step in both runs, because compile doesn't touch `optimizer.step()`. That's the Day 5 fused-Adam target.
+- Peak memory went from 9.43 to 6.96 GB, since fused kernels don't save the intermediate tensors.
+- Trace step times (456–461 ms and 300–304 ms) are close to the untraced ones, so profiler overhead is small here.
+- The earlier kernels/step count of 5,428 / 1,543 didn't match the kernel events in the traces (it was probably counting another event type), so it's been replaced.
+
 ## 3b. Why vocab 50304 beats 50257 (2 sentences)
 
 *Verify (Day 4):* lm_head micro-bench 50257: … ms vs 50304: … ms; R4→R5: … → … ms. 50304 = …, 50257 = …
