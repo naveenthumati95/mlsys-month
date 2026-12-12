@@ -168,7 +168,7 @@ def main():
         # TODO (Day 3): model = torch.compile(model)
         #   - the first 1-2 steps compile (can take ~1 min on a T4): that's why --warmup exists. Print warmup ms.
         #   - Q: why compile AFTER .to(device)? Why does raw_model still matter (config, state_dict)?
-        raise NotImplementedError("Day 3: model = torch.compile(model)")
+        model = torch.compile(model)
 
     # ---- data + optimizer ----
     train_loader = DataLoaderLite(args.B, args.T, "train")
@@ -205,16 +205,22 @@ def main():
             # TODO (Day 3, you): label regions so they show up as named blocks in the trace, e.g.
             #   with torch.profiler.record_function("forward"):   ... same for "backward" and "optimizer"
             with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype, enabled=amp_dtype is not None):
-                logits, loss = model(x, y)
+                with torch.profiler.record_function("forward"):
+                    logits, loss = model(x, y)
             mem.sample()
-            optimizer.zero_grad(set_to_none=True)
             if scaler is not None:
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
+                with torch.profiler.record_function("backward"):
+                    optimizer.zero_grad(set_to_none=True)
+                    scaler.scale(loss).backward()
+                with torch.profiler.record_function("optimizer"):
+                    scaler.step(optimizer)
+                    scaler.update()
             else:
-                loss.backward()
-                optimizer.step()
+                with torch.profiler.record_function("backward"):
+                    optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                with torch.profiler.record_function("optimizer"):
+                    optimizer.step()
             ms = timer.stop()
             suffix = " (warmup)" if step < args.warmup else ""
             print(f"step {step:3d} | loss {loss.item():.4f} | {ms:.0f} ms{suffix}")
