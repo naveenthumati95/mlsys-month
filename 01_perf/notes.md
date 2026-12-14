@@ -200,6 +200,33 @@ The prediction mostly holds. 50257 is the slowest by far, 50264 is within 3.6% o
 
 *Verify (Day 4, T4):* lm_head micro-bench 50257: 80.2 ms vs 50304: 51.9 ms (s = 1.55); R4 → R5: 281.7 ms → 266.1 ms (5.5% faster, prediction ≈ 3%). The gain is bigger than predicted because the T4 punishes the misaligned shape more than the A100 in the video did, and smaller than Amdahl with s = 1.55 would give (9.5%), probably because Inductor already pads part of the misalignment away at R4 (a guess). 50304 = 2⁷ × 393, 50257 = 29 × 1733 (odd).
 
+## Day 5 predictions (R6 fused AdamW)
+*(Mate's own answers, written Dec 14. The "Correction and completion" part underneath was written by Claude on Mate's request, so that part is **not closed book**.)*
+
+**Mate's answers**
+- min time = 28 × 124 × 10⁶ / (320 × 10⁹) s = 0.01085 s = **10.85 ms**
+- AdamW (`multi_tensor_apply_kernel`) takes **~46 ms/step** in both runs (from the Day 3 traces).
+
+**Correction and completion (Claude)**
+Both numbers are right. The arithmetic is correct: AdamW reads the weight, gradient, m and v (16 bytes per parameter, all fp32) and writes back the weight, m and v (12 bytes), so it moves 28 bytes × 124 M ≈ 3.48 GB per step, and 3.48 GB / 320 GB/s = 10.9 ms. (With V = 50,304 there are 124.48 M parameters instead of 124.44 M, which changes nothing.) Write the formula with brackets, as 28 × 124·10⁶ / (320·10⁹), because without them it reads as "divide by 320, then multiply by 10⁹". Three things were missing, so they are added here.
+
+*1. A realistic floor, not just the ideal one.* The T4 never reaches its 320 GB/s spec. On Day 2 the GELU benchmark got 242 GB/s, which is about 75% of peak. At that rate the same 3.48 GB takes **about 14.4 ms**, so a perfect single-pass AdamW on this GPU would take roughly 11–15 ms.
+
+*2. Why the current AdamW takes 46 ms, about 4 times the floor.* The default CUDA AdamW is the `foreach` version. It groups the tensors so there are few kernel launches, but it still runs the update as a chain of separate operations, and every operation reads its inputs from HBM and writes its output back. In PyTorch's `_multi_tensor_adam`, one step is roughly this sequence (bytes per parameter in brackets, all fp32):
+- weight decay `p *= 1 − lr·λ` (read p, write p: 8 B). It runs because the plain `AdamW` uses weight_decay = 0.01 on every parameter until Day 5 adds the groups.
+- `m = lerp(m, g, 1 − β₁)` (read m and g, write m: 12 B)
+- `v *= β₂`, then `v += (1 − β₂)·g·g` (8 B + 12 B = 20 B)
+- `denom = sqrt(v)` into a new temporary tensor (8 B), then `denom /= sqrt(bias correction 2)` (8 B), then `denom += ε` (8 B)
+- `p += −step_size · m / denom` (read p, m and denom, write p: 16 B)
+
+That adds up to about **80 bytes per parameter**, almost three times the 28 of a single pass. On top of that, the fp16 rungs have GradScaler's unscale, which is also a `multi_tensor_apply_kernel` and reads and writes every gradient once more (8 B). So the total is about 88 B × 124 M ≈ 10.9 GB per step, and 10.9 GB / 242 GB/s ≈ **45 ms**. That matches the 46 ms in the traces almost exactly, so the optimizer is limited by memory traffic, and the problem is how many passes it makes, not how fast each pass runs.
+
+*3. The R6 prediction itself.* `fused=True` does the whole update for each parameter in one kernel: it loads p, g, m and v into registers once, does all the math there and writes p, m and v back once, which is the 28-byte case. With GradScaler, the fused optimizer also takes the scale factor as an argument and does the unscaling inside the same kernel, so the separate unscale pass mostly disappears (a quick inf/NaN check over the gradients probably remains, which is about 4 B per parameter). That puts the fused step at about 28–36 B per parameter, or roughly **14–19 ms** at 242 GB/s. The saving is therefore about 46 − 16 ≈ **30 ms per step**, so the prediction is that **R6 ≈ 266 − 30 ≈ 236 ms, which is about 11% faster than R5** (a reasonable range is 230–245 ms). Two caveats: compare R5 and R6 from the same dress-rehearsal run, because Colab T4s drift by over 10% between sessions (see Day 4), and the saving won't be the full 30 ms if part of the old optimizer time was overlapping with something else, which the Day 3 traces suggest it wasn't (GPU idle was only about 1%).
+
+*Sanity check against Day 1 (Mac).* On the Mac the same 80 B per parameter of `foreach` traffic is about 10 GB per step, which at a realistic ~90–100 GB/s is around 100 ms. That is almost the whole fixed cost a ≈ 105 ms from the Day 1 fit, so the optimizer is not just a plausible share of a, it is probably most of it. (The Day 1 note above estimated only ~29 ms because it assumed a single 28-byte pass; this is a guess and was not measured on the Mac.)
+
+*Measured (fill after the Day 5 dress rehearsal):* R5 = … ms, R6 = … ms in the same run, so fused AdamW saved … ms (prediction ≈ 30 ms, 266 → ≈ 236 ms).
+
 ## 4. Open question: 2,217 tok/s at B=8 vs 812 tok/s at B=4 (MPS)
 *(Written up with Claude on Dec 9 after the sweep, so this one is **not closed book**. Re-explain it from memory in 3 sentences on Day 6.)*
 
