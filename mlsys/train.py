@@ -34,8 +34,8 @@ def configure_optimizers(model: torch.nn.Module, weight_decay: float, lr: float,
     # TODO (Day 5, you): the split rule, two lines. Decide by p.dim():
     #   which tensors are matrices (matmul and embedding weights) and which are vectors
     #   (biases, LayerNorm weight and bias)? Matrices get decay, vectors don't.
-    decay_params = []     # <- replace with a list comprehension over param_dict
-    nodecay_params = []   # <- replace with a list comprehension over param_dict
+    decay_params = [p for n,p in param_dict.items() if p.dim() >= 2]     # <- replace with a list comprehension over param_dict
+    nodecay_params = [p for n,p in param_dict.items() if p.dim() < 2]   # <- replace with a list comprehension over param_dict
 
     assert len(decay_params) + len(nodecay_params) == len(param_dict), \
         "every parameter must be in exactly one group (did you write the two lines above?)"
@@ -85,7 +85,7 @@ def forward_backward(model, loader, grad_accum: int, device: str, amp_dtype=None
         #   tokens, but backward() ADDS gradients across calls. What must you do to `loss` so that
         #   the summed gradient equals the gradient of the mean over all grad_accum micro-batches?
         #   (understanding check 4; tests/test_train.py fails by a factor of grad_accum without it)
-
+        loss = loss / grad_accum
         loss_accum += loss.detach()
         with torch.profiler.record_function("backward"):
             if scaler is not None:
