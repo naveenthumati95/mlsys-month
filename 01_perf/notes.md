@@ -106,9 +106,96 @@ torch.compile fuses chains of memory-bound elementwise ops into single Triton ke
 
 **7.** See checkpoint 3a above.
 
-## 3b. Why vocab 50304 beats 50257 (2 sentences)
+## Day 4 predictions (R4 memory, R5 speed)
+*(Written by Claude on Dec 14 at Mate's request, so this is **not closed book**. The "Measured" lines get filled after the T4 run, cells D4-b and D4-c.)*
 
-*Verify (Day 4):* lm_head micro-bench 50257: … ms vs 50304: … ms; R4→R5: … → … ms. 50304 = …, 50257 = …
+**Predict 1: how much peak memory will R4 (SDPA) save?**
+The hand-written attention creates (B, nh, T, T) tensors in every layer, and autograd keeps some of them alive until the backward pass. At R3 the scale, mask and softmax already run as one fused Triton kernel, so the plan assumes two such tensors survive per layer: the scores and the probabilities. SDPA keeps neither of them, because its kernel works on tiles in on-chip memory and only saves a small (B, nh, T) log-sum-exp vector for the backward pass.
+
+- One (B, nh, T, T) tensor at B = 4, nh = 12, T = 1024 has 4 × 12 × 1024 × 1024 = 50,331,648 elements.
+- In fp16 (2 bytes per element) that is 100.7 MB. In fp32 (4 bytes) it is 201.3 MB. Under autocast the matmul output is fp16 but softmax runs in fp32, so the real size per tensor sits between the two.
+- Two tensors per layer across 12 layers is 24 tensors, which gives **2.42 GB if all are fp16 and 4.83 GB if all are fp32**. A mix of one fp16 and one fp32 tensor per layer gives about 3.6 GB.
+- R3's measured peak is 6.96 GB, so the prediction is that **R4's peak lands around 2.1–4.8 GB, with a best guess of about 3.3 GB**.
+- If only one T×T tensor per layer actually survives in the compiled graph (Inductor can save just the probabilities, because the softmax backward needs only those), the saving halves to about 1.2–2.4 GB. The measured drop tells you which of the two is true.
+
+*Measured (fill after D4-b):* R4 peak = … GB, so the drop from R3 is … GB, which matches the … estimate.
+
+**Predict 2: how much faster will R5 (vocab 50304) make the whole step?**
+Only the lm_head matmul (and the cross-entropy over its V outputs) changes, so this is an Amdahl's-law question: a speedup on one part of the step only helps in proportion to that part's share of the time.
+
+- The lm_head costs 2·C·V FLOPs per token in the forward pass and three times that for forward plus backward: 6 × 768 × 50,257 = 231.6 MFLOPs per token.
+- Your Day 1 formula gives 854.4 MFLOPs per token in total at T = 1024, so the lm_head's share is **f = 231.6 / 854.4 ≈ 0.27**. More than a quarter of all the FLOPs in GPT-2 small are in that one matmul, because V = 50,257 is so much larger than C = 768.
+- The step time becomes t_new = (1 − f)·t_old + f·t_old / s, where s is how much faster the lm_head itself gets.
+- Working backwards from Karpathy's A100 numbers (96 ms → 93 ms at this rung): 93/96 = 1 − 0.27·(1 − 1/s), which gives 1 − 1/s ≈ 0.115 and **s ≈ 1.13**. So in the video the lm_head matmul gets about 13% faster, and the whole step gets about 3% faster.
+- Prediction for the T4: **R5 is about 3% faster than R4** if the lm_head speeds up by a similar factor. The micro-benchmark (D4-c) measures s directly, so you can check both numbers. Treating f as a time share is only approximate, because the lm_head runs at a different efficiency than the rest of the step.
+- Note: at R5 the `mflops_tok` column uses V = 50,304, so MFU counts the 47 padded rows as useful work. That inflates MFU by about 0.03%, which is negligible.
+
+*Measured (fill after D4-b and D4-c):* R4 = … ms, R5 = … ms, so the step is …% faster. The micro-benchmark gives s = … (50257 → 50304).
+
+## Day 4 theory notes: understanding checks
+*(Written by Claude on Dec 14 at Mate's request, so these are **not closed book**. Cover each answer, try it yourself first, then compare. The online-softmax code in `01_perf/online_softmax.py` was also written by Claude; rewrite it yourself from check 1 when you revise.)*
+
+**1. Derive the online-softmax update.**
+Take one row of scores x, split into two blocks x⁽¹⁾ and x⁽²⁾, with value rows v. After block 1 you hold three numbers (per query row):
+- m₁ = max of x⁽¹⁾,
+- ℓ₁ = Σ over block 1 of exp(xᵢ − m₁),
+- o₁ = Σ over block 1 of exp(xᵢ − m₁)·vᵢ.
+
+When block 2 arrives, the new maximum is m = max(m₁, max of x⁽²⁾). Everything accumulated so far was computed relative to m₁, and it has to be re-expressed relative to m. Since exp(xᵢ − m) = exp(xᵢ − m₁)·exp(m₁ − m), every old term only needs to be multiplied by the single correction factor α = exp(m₁ − m):
+- ℓ = α·ℓ₁ + Σ over block 2 of exp(xᵢ − m),
+- o = α·o₁ + Σ over block 2 of exp(xᵢ − m)·vᵢ.
+
+The factor α is at most 1 (because m ≥ m₁), so nothing overflows, and when block 2 doesn't contain a new maximum, α = 1 and nothing changes. Repeating this for every block gives, after the last block, ℓ = Σᵢ exp(xᵢ − m) and o = Σᵢ exp(xᵢ − m)·vᵢ over all keys, where m is the global maximum. Then
+
+o / ℓ = Σᵢ exp(xᵢ − m)·vᵢ / Σⱼ exp(xⱼ − m) = Σᵢ [exp(xᵢ) / Σⱼ exp(xⱼ)]·vᵢ = Σᵢ softmax(x)ᵢ·vᵢ,
+
+because the common factor exp(−m) cancels between numerator and denominator. That is exactly the softmax-weighted sum of the value rows, so the blockwise computation is exact, not an approximation. The code in `01_perf/online_softmax.py` implements exactly these three lines and matches `torch.softmax(...) @ v` to about 2e-7 for any block size.
+
+**2. Why is FlashAttention faster even though it does more FLOPs?**
+Setup: one head, T = 1024, head dimension d = 64, fp16 (2 bytes per element).
+- One (T, T) matrix is 1024 × 1024 × 2 bytes = 2.1 MB. Naive attention writes the scores S, reads S and writes the masked scores, reads those and writes the probabilities P, and finally reads P for P @ V. That is about 6 passes over a (T, T) matrix, or roughly 12.6 MB, plus 0.5 MB for reading Q, K, V and writing O (four (T, d) matrices of 131 KB each). In total, about **13 MB of HBM traffic**.
+- FlashAttention only has to read Q, K and V and write O, which is about 0.5 MB, plus some re-reading of blocks (about 1–2 MB in total, see check 3). That is roughly **10 times fewer bytes**.
+- The FLOPs are the same for both in the forward pass: Q @ Kᵀ and P @ V are each 2·T²·d, so 4 × 1024² × 64 ≈ 268 MFLOPs. FlashAttention adds a little extra work for the rescaling, and in the backward pass it recomputes S, which costs another 2·T²·d FLOPs.
+- On the T4 (65 TFLOP/s fp16, 320 GB/s), the naive version needs about 13 MB / 320 GB/s ≈ **41 µs to move its bytes** but only about 268 MFLOP / 65 TFLOP/s ≈ **4 µs of math**, so it is memory-bound by a factor of about ten. FlashAttention needs about 5 µs for its bytes and about 4–5 µs for its (slightly larger) math, so it becomes roughly balanced, and the whole thing is several times faster.
+- The general lesson is the roofline from Day 2: when an operation is memory-bound, adding FLOPs is cheap and removing bytes is what speeds it up. Recomputing S in the backward pass trades about 2 µs of math for about 8 MB of avoided HBM traffic.
+
+**3. FlashAttention's HBM accesses are Θ(N²d²/M). Explain each term, and why a bigger SRAM helps.**
+In the paper's notation, N is the sequence length (our T), d is the head dimension and M is the size of on-chip SRAM, counted in elements.
+- In Algorithm 1, the key/value block size is B_c = ⌈M / (4d)⌉: four blocks of shape (B_c, d) must fit in SRAM at the same time.
+- The outer loop runs over the key/value blocks, so it runs T_c = ⌈N / B_c⌉ times.
+- In each outer iteration, the K and V block is loaded once, and then the inner loop walks over all of Q, reading every Q block and every partial output O block (with its ℓ and m) and writing O back. That is Θ(N·d) HBM traffic per outer iteration.
+- Multiplying: Θ(T_c · N·d) = Θ((N / B_c)·N·d) = Θ(N·N·d·4d / M) = **Θ(N²d²/M)**. The d² comes from d appearing once in the size of each row moved and once in how small the blocks have to be; the 1/M says that a bigger SRAM allows bigger blocks, which means fewer outer passes and therefore fewer re-reads of Q and O.
+- Plugging in N = 1024, d = 64 and M ≈ 100 KB ÷ 2 bytes ≈ 51,200 elements: B_c = 51,200 / 256 = 200, so T_c = ⌈1024 / 200⌉ = 6 outer passes. Each pass reads Q and O and writes O, about 3 × 1024 × 64 ≈ 197,000 elements, so in total about **1.2 million element accesses**.
+- Standard attention is Θ(N·d + N²) in the paper's counting, about 1.1 million elements at this size, but in practice it touches the N² matrix about 6 times (check 2), so it is closer to **6.5 million element accesses**. At this size FlashAttention does about 5 times fewer accesses with the constants included, and asymptotically the ratio is d²/M ≈ 4096 / 51,200 ≈ 0.08, i.e. about 12 times fewer.
+- Why bigger SRAM matters in practice: a T4 SM has 64 KB of shared memory, an A100 up to 164 KB and an H100 up to 228 KB, so newer GPUs get bigger tiles and fewer passes. (FlashAttention-2 also swaps the loops, putting Q on the outside, so each O block stays in SRAM until it is finished. That removes the repeated reads and writes of O. This comes back in Week 2.)
+
+**4. Why does the T4 get the memory-efficient kernel and not flash?**
+PyTorch's flash backend is built from the FlashAttention-2 kernels, which are compiled only for compute capability 8.0 and newer (A100, RTX 30xx and later). Those kernels rely on Ampere features: the newer tensor-core instructions for fp16/bf16, asynchronous copies from global memory into shared memory (`cp.async`, which lets loading the next tile overlap with computing on the current one), and more shared memory per SM. The T4 is a Turing GPU with compute capability 7.5, so it has none of the asynchronous-copy hardware and only 64 KB of shared memory per SM. When flash is unavailable, `F.scaled_dot_product_attention` falls back to the **memory-efficient** backend, which comes from xFormers and is built on CUTLASS. It uses the same idea (tiles plus online softmax, never storing the T×T matrix) and supports much older GPUs, but it is not as fast as FlashAttention-2.
+*Verify (D4-d, `sdpa_backend_check.py`):* FLASH_ATTENTION … (expected: fails with a "no available kernel" style error), EFFICIENT_ATTENTION … (expected OK), MATH … (expected OK), default kernel name: … (expected to contain "efficient" or "cutlass"/"fmha").
+
+**5. Why 50304 and not 50260? Tile versus wave quantization.**
+Each number written as a power of 2 times an odd number:
+- 50257 = 2⁰ × 50257 (odd; it factors as 29 × 1733),
+- 50260 = 2² × 12565,
+- 50264 = 2³ × 6283,
+- 50304 = 2⁷ × 393.
+
+*Tile quantization* (the work inside one output tile that is wasted at the edge of the matrix): with 128-wide tiles along V, every one of these values needs ⌈V / 128⌉ = **393 tiles**. Only the last tile differs: it is 81/128 = 63% full for 50257, 84/128 = 66% for 50260, 88/128 = 69% for 50264 and 100% for 50304. So padding saves at most part of one tile out of 393, about 0.1% of the work. Tile quantization alone cannot explain a noticeable speedup.
+
+*Wave quantization* (SMs left idle in the last round of tiles): the lm_head output is (B·T, V) = (4096, V). With 128 × 128 output tiles that is 32 × 393 = 12,576 tiles. The T4 has 40 SMs, so with one tile per SM at a time that is ⌈12,576 / 40⌉ = 315 waves, and the last wave keeps only 16 of the 40 SMs busy. This is the same for all four values of V, because they all have 393 tiles, so padding V does **not** fix wave quantization here, and with 315 waves one partial wave only costs about 0.2% anyway. (Real kernels can run more than one tile per SM, which changes these numbers but not the conclusion.)
+
+*So what does padding fix?* **Alignment.** With fp16, a row of the (4096, V) logits matrix is V × 2 bytes long. For V = 50257 that is 100,514 bytes, which is not a multiple of 16, so the rows don't start on 16-byte boundaries. Tensor-core kernels want every dimension and leading stride to be a multiple of 8 fp16 elements (16 bytes) so they can use full-width vector loads and stores; NVIDIA's matmul guide recommends multiples of 8 for fp16. When that isn't true, cuBLAS has to pick a slower, more general kernel. 50260 is only a multiple of 4 (8 bytes), so it still isn't enough. 50264 is the smallest value above 50257 that restores 16-byte alignment, and 50304 = 128 × 393 also makes V an exact multiple of the common tile widths (64 and 128), so no tile ever needs bounds checks. "Nice" powers of two cover every alignment a kernel might want.
+*Prediction for D4-c:* 50257 and 50260 are the slow ones, and 50264 is about as fast as 50304. If that holds, the win is alignment and kernel selection, not tile count.
+*Verify (D4-c):* 50257: … ms, 50260: … ms, 50264: … ms, 50304: … ms.
+
+**6.** See checkpoint 3b below.
+
+## 3b. Why vocab 50304 beats 50257 (2 sentences)
+*(Written by Claude on Dec 14, so this is **not closed book**. Re-explain it from memory on Day 6.)*
+
+50257 is odd, so the lm_head's vocabulary dimension, and the row length of its (B·T, V) logits in fp16, is not a multiple of 8 elements (16 bytes); tensor-core matmul kernels then can't use their aligned, full-width loads and stores, cuBLAS falls back to a slower general kernel, and the last 128-wide tile is only partly used. Padding to 50304 = 128 × 393 adds just 0.09% more FLOPs (47 extra rows that are never a target, whose logits the model quickly learns to push down), but makes the biggest matmul in GPT-2 small, about 27% of all its FLOPs, alignment- and tile-friendly, so the whole step gets a few percent faster.
+
+*Verify (Day 4):* lm_head micro-bench 50257: … ms vs 50304: … ms (s = …); R4 → R5: … ms → … ms (…% faster, prediction ≈ 3%). 50304 = 2⁷ × 393, 50257 = 29 × 1733 (odd).
 
 ## 4. Open question: 2,217 tok/s at B=8 vs 812 tok/s at B=4 (MPS)
 *(Written up with Claude on Dec 9 after the sweep, so this one is **not closed book**. Re-explain it from memory in 3 sentences on Day 6.)*

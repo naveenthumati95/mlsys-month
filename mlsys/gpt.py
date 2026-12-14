@@ -1,8 +1,9 @@
 """
 GPT-2 (124M) in one file. Day 2 of the Bridge.
 
-Rules for this week: attention written by hand (no F.scaled_dot_product_attention),
-fp32, no torch.compile, vocab stays 50257, no dropout. Those are Week 1 ladder steps.
+Defaults reproduce GPT-2 exactly (hand-written attention, vocab 50257) so the HF parity test never changes.
+Week 1 ladder switches live in GPTConfig: attn_impl="sdpa" (rung R4) and vocab_size=50304 (rung R5).
+Precision, torch.compile and the optimizer are applied by the harness (01_perf/bench.py), not here.
 
 Module names deliberately match HuggingFace's GPT2LMHeadModel state_dict keys
 (transformer.h.0.attn.c_attn.weight, ...) so from_pretrained is a straight copy.
@@ -23,6 +24,7 @@ class GPTConfig:
     n_layer: int = 12
     n_head: int = 12
     n_embd: int = 768
+    attn_impl: str = "manual"  # "manual" = hand-written attention (Bridge); "sdpa" = F.scaled_dot_product_attention (R4)
 
 
 class CausalSelfAttention(nn.Module):
@@ -40,6 +42,8 @@ class CausalSelfAttention(nn.Module):
         # TODO: store n_head and n_embd
         self.n_head = config.n_head
         self.n_embd = config.n_embd
+        assert config.attn_impl in ("manual", "sdpa"), config.attn_impl
+        self.attn_impl = config.attn_impl
         # TODO: causal mask buffer of shape (1, 1, block_size, block_size) so it broadcasts over (B, nh, T, T).
         #       Name it e.g. 'causal_mask' (NOT 'bias') and pass persistent=False so it never
         #       appears in state_dict() -> your keys line up with HF's parameter keys.
@@ -69,15 +73,21 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, nh, hs).transpose(1, 2)
         v = v.view(B, T, nh, hs).transpose(1, 2)
         assert q.shape == k.shape == v.shape == (B, nh, T, hs), q.shape
-        att = q @ k.transpose(-2, -1) * hs**-0.5
-        assert att.shape == (B, nh, T, T), att.shape
-        mask = self.causal_mask[:T, :T]
-        assert mask.shape == (T, T), mask.shape
-        att = att.masked_fill(mask == 0, float('-inf'))
-        att = att.softmax(dim=-1)
-        y = att @ v
-        assert y.shape == (B, nh, T, hs), y.shape
-        y = y.transpose(1, 2).contiguous().view(B, T, C)
+        if self.attn_impl == "sdpa":
+            # R4: one fused, tiled kernel (flash on sm80+, memory-efficient on the T4, math fallback elsewhere).
+            # Same math as the manual branch: default scale is hs**-0.5 and is_causal applies the causal mask,
+            # but the (B, nh, T, T) score/probability tensors are never written to HBM.
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            att = q @ k.transpose(-2, -1) * hs**-0.5
+            assert att.shape == (B, nh, T, T), att.shape
+            mask = self.causal_mask[:T, :T]
+            assert mask.shape == (T, T), mask.shape
+            att = att.masked_fill(mask == 0, float('-inf'))
+            att = att.softmax(dim=-1)
+            y = att @ v
+        assert y.shape == (B, nh, T, hs), y.shape          # both branches return heads on dim 1
+        y = y.transpose(1, 2).contiguous().view(B, T, C)   # re-assemble heads: (B, T, nh, hs) -> (B, T, C)
         assert y.shape == (B, T, C), y.shape
         y = self.c_proj(y)
         assert y.shape == (B, T, C), y.shape

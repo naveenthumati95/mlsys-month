@@ -159,8 +159,8 @@ def main():
     #   GPTConfig(block_size=max(1024, args.T), vocab_size=args.vocab, n_layer=..., n_head=..., n_embd=...)
     #   (Day 4 adds attn_impl=args.attn to GPTConfig; until then assert args.attn == "manual")
     #   model.to(device); model.train()
-    model = GPT(GPTConfig(block_size=max(1024,args.T), vocab_size=args.vocab, n_layer=args.n_layer, n_head=args.n_head, n_embd=args.n_embd))
-    assert args.attn == "manual"
+    model = GPT(GPTConfig(block_size=max(1024,args.T), vocab_size=args.vocab, n_layer=args.n_layer, n_head=args.n_head, n_embd=args.n_embd,
+                          attn_impl=args.attn))   # Day 4: R4 switches to "sdpa"; R5 sets vocab 50304
     model.to(device)
     model.train()
     raw_model = model  # keep a handle to the un-compiled module (Day 3: compile returns a wrapper)
