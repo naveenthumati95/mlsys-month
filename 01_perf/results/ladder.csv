@@ -9,3 +9,11 @@ date,commit,device,torch,host,rung,tag,B,T,tf32,amp,compile,attn,vocab,fused_ada
 2026-12-14 13:10,bf47e98,Tesla T4,2.14.1+cu130,0ef986d18fa0,4,T4 day4,4,1024,True,auto,True,sdpa,50257,False,20,281.7,14542,4.54,0.1912,6.5045,854.4
 2026-12-14 13:11,bf47e98-dirty,Tesla T4,2.14.1+cu130,0ef986d18fa0,5,T4 day4,4,1024,True,auto,True,sdpa,50304,False,20,266.1,15390,4.55,0.2024,6.5843,854.7
 2026-12-14 13:12,bf47e98-dirty,Tesla T4,2.14.1+cu130,0ef986d18fa0,3,T4 day4 R3 again (drift check),4,1024,True,auto,True,manual,50257,False,20,340.2,12038,6.96,0.1582,6.5045,854.4
+2026-12-14 16:59,0a3a581,Tesla T4,2.14.1+cu130,4c4cb9399822,0,T4 day5 rehearsal,4,1024,False,none,False,manual,50257,False,20,1199.2,3416,9.74,0.0449,6.5363,854.4
+2026-12-14 17:00,0a3a581-dirty,Tesla T4,2.14.1+cu130,4c4cb9399822,1,T4 day5 rehearsal,4,1024,True,none,False,manual,50257,False,20,1260.3,3250,9.74,0.0427,6.5363,854.4
+2026-12-14 17:00,0a3a581-dirty,Tesla T4,2.14.1+cu130,4c4cb9399822,2,T4 day5 rehearsal,4,1024,True,auto,False,manual,50257,False,20,492.1,8324,9.31,0.1094,6.5356,854.4
+2026-12-14 17:01,0a3a581-dirty,Tesla T4,2.14.1+cu130,4c4cb9399822,3,T4 day5 rehearsal,4,1024,True,auto,True,manual,50257,False,20,333.5,12281,6.94,0.1614,6.539,854.4
+2026-12-14 17:02,0a3a581-dirty,Tesla T4,2.14.1+cu130,4c4cb9399822,4,T4 day5 rehearsal,4,1024,True,auto,True,sdpa,50257,False,20,283.9,14430,4.52,0.1897,6.5397,854.4
+2026-12-14 17:03,0a3a581-dirty,Tesla T4,2.14.1+cu130,4c4cb9399822,5,T4 day5 rehearsal,4,1024,True,auto,True,sdpa,50304,False,20,264.4,15494,4.45,0.2037,6.509,854.7
+2026-12-14 17:04,0a3a581-dirty,Tesla T4,2.14.1+cu130,4c4cb9399822,6,T4 day5 rehearsal,4,1024,True,auto,True,sdpa,50304,True,20,242.8,16872,4.45,0.2218,6.4895,854.7
+2026-12-14 17:04,0a3a581-dirty,Tesla T4,2.14.1+cu130,4c4cb9399822,5,T4 day5 rehearsal R5 again (drift check),4,1024,True,auto,True,sdpa,50304,False,20,268.4,15260,4.45,0.2006,6.5083,854.7
