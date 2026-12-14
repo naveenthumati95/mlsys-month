@@ -14,6 +14,15 @@ everything else (precision, compile, optimizer) wraps the model here, so gpt.py'
 parity test never change.
 
 Day 1: only the rung-0 path (the TODO(Day 1) blocks). The other TODOs carry the day they're for.
+
+Day 5: every rung now runs a real GPT-2 training step from mlsys/train.py: AdamW with decay groups
+(weight decay 0.1 on matrices only, betas 0.9/0.95), warmup + cosine LR, global-norm clipping at 1.0,
+and optional gradient accumulation (--grad_accum k: k micro-batches of B per optimizer step).
+R6 changes only one thing: --fused_adam. Rows from before Day 5 used plain AdamW without clipping,
+so compare R5 vs R6 from the same run_ladder.sh session, not against older rows.
+  # gradient accumulation check (Measure 2): the "norm" printed at step 0 must match between these two
+  python 01_perf/bench.py --rung 0 --B 4 --grad_accum 1 --warmup 0 --steps 1 --csv /tmp/accum.csv
+  python 01_perf/bench.py --rung 0 --B 1 --grad_accum 4 --warmup 0 --steps 1 --csv /tmp/accum.csv
 """
 import argparse
 import contextlib
@@ -25,6 +34,7 @@ from mlsys.data import DataLoaderLite
 from mlsys.gpt import GPT, GPTConfig
 from mlsys.perf import (MemTracker, StepTimer, append_csv, flops_per_token, mfu, peak_flops_for,
                         pick_device, run_info)
+from mlsys.train import configure_optimizers, forward_backward, get_lr
 
 # Cumulative: rung k = rung k-1 + these overrides.  (given: bookkeeping, not a learning target)
 RUNGS = {
@@ -55,7 +65,12 @@ def get_args():
     p.add_argument("--n_embd", type=int, default=768)
     p.add_argument("--B", type=int, default=4)
     p.add_argument("--T", type=int, default=1024)
-    p.add_argument("--lr", type=float, default=3e-4)
+    # optimizer / step (Day 5). Same for every rung, so only --fused_adam differs at R6.
+    p.add_argument("--lr", type=float, default=6e-4, help="max LR (GPT-3 small); min LR = 10%% of it")
+    p.add_argument("--lr_warmup", type=int, default=10, help="LR warmup steps (linear), then cosine to the end of the run")
+    p.add_argument("--weight_decay", type=float, default=0.1)
+    p.add_argument("--grad_clip", type=float, default=1.0, help="global-norm clip; 0 = off (norm not computed)")
+    p.add_argument("--grad_accum", type=int, default=1, help="micro-batches of B per optimizer step")
     # measurement
     p.add_argument("--warmup", type=int, default=10, help="untimed steps (compile + allocator warmup)")
     p.add_argument("--steps", type=int, default=20, help="timed steps")
@@ -172,10 +187,8 @@ def main():
 
     # ---- data + optimizer ----
     train_loader = DataLoaderLite(args.B, args.T, "train")
-    # TODO (Day 1): plain AdamW(lr=args.lr). Day 5 replaces this with configure_optimizers(fused=...)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
-    if args.fused_adam:
-        raise NotImplementedError("Day 5: fused AdamW + weight-decay groups")
+    # Day 5: decay groups + fused switch (mlsys/train.py). Built from raw_model: same tensors as the compiled one.
+    optimizer = configure_optimizers(raw_model, weight_decay=args.weight_decay, lr=args.lr, fused=args.fused_adam)
     scaler = torch.amp.GradScaler("cuda") if use_scaler else None  # TODO (Day 2): torch.amp.GradScaler("cuda") if use_scaler
 
     timer, mem = StepTimer(device), MemTracker(device)
@@ -199,31 +212,27 @@ def main():
         for step in range(total):
             if step == args.warmup: mem.start()
             timer.start()
-            x, y = train_loader.next_batch()
-            x = x.to(device)
-            y = y.to(device)
-            # TODO (Day 3, you): label regions so they show up as named blocks in the trace, e.g.
-            #   with torch.profiler.record_function("forward"):   ... same for "backward" and "optimizer"
-            with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype, enabled=amp_dtype is not None):
-                with torch.profiler.record_function("forward"):
-                    logits, loss = model(x, y)
+            optimizer.zero_grad(set_to_none=True)
+            # Day 5: grad_accum micro-batches -> summed gradients (labels "forward"/"backward" are inside)
+            loss = forward_backward(model, train_loader, args.grad_accum, device, amp_dtype, scaler)
             mem.sample()
-            if scaler is not None:
-                with torch.profiler.record_function("backward"):
-                    optimizer.zero_grad(set_to_none=True)
-                    scaler.scale(loss).backward()
-                with torch.profiler.record_function("optimizer"):
-                    scaler.step(optimizer)
+            with torch.profiler.record_function("optimizer"):
+                if scaler is not None:
+                    scaler.unscale_(optimizer)        # clip the TRUE gradients, not the loss-scaled ones
+                norm = (torch.nn.utils.clip_grad_norm_(raw_model.parameters(), args.grad_clip)
+                        if args.grad_clip > 0 else None)
+                lr = get_lr(step, args.lr, 0.1 * args.lr, args.lr_warmup, total)
+                for group in optimizer.param_groups:
+                    group["lr"] = lr
+                if scaler is not None:
+                    scaler.step(optimizer)            # skips the step if the gradients contain inf/NaN
                     scaler.update()
-            else:
-                with torch.profiler.record_function("backward"):
-                    optimizer.zero_grad(set_to_none=True)
-                    loss.backward()
-                with torch.profiler.record_function("optimizer"):
+                else:
                     optimizer.step()
             ms = timer.stop()
             suffix = " (warmup)" if step < args.warmup else ""
-            print(f"step {step:3d} | loss {loss.item():.4f} | {ms:.0f} ms{suffix}")
+            norm_s = f" | norm {norm.item():.6f}" if norm is not None else ""
+            print(f"step {step:3d} | loss {loss.item():.4f} | lr {lr:.2e}{norm_s} | {ms:.0f} ms{suffix}")
             if prof is not None:
                 prof.step()                       # tells the profiler schedule one step has finished
     if prof is not None:
@@ -233,12 +242,12 @@ def main():
 
     # ---- results row (given once the loop works) ----
     ms = timer.median_ms(skip=args.warmup)
-    tok_s = args.B * args.T / (ms / 1e3)
+    tok_s = args.B * args.T * args.grad_accum / (ms / 1e3)   # tokens per optimizer step / time
     fpt = flops_per_token(raw_model.config.n_layer, raw_model.config.n_embd, raw_model.config.vocab_size, args.T)
     peak = mem.peak()
     util = mfu(tok_s, fpt, peak_flops_for(device))
     row = run_info(device) | {
-        "rung": args.rung, "tag": args.tag, "B": args.B, "T": args.T,
+        "rung": args.rung, "tag": (args.tag + (f" accum={args.grad_accum}" if args.grad_accum > 1 else "")).strip(), "B": args.B, "T": args.T,
         "tf32": args.tf32, "amp": args.amp, "compile": args.compile, "attn": args.attn,
         "vocab": args.vocab, "fused_adam": args.fused_adam, "steps": args.steps,
         "ms_step": round(ms, 1), "tok_s": round(tok_s), "peak_mem_gb": round(peak / 1e9, 2) if peak else "",
