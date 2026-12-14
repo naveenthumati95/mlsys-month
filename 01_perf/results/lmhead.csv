@@ -1,0 +1,5 @@
+date,commit,device,torch,host,V,M,C,dtype,ms,tflops
+2026-12-14 13:12,bf47e98-dirty,Tesla T4,2.14.1+cu130,0ef986d18fa0,50257,4096,768,torch.float16,80.2241,11.824
+2026-12-14 13:12,bf47e98-dirty,Tesla T4,2.14.1+cu130,0ef986d18fa0,50260,4096,768,torch.float16,64.6163,14.681
+2026-12-14 13:12,bf47e98-dirty,Tesla T4,2.14.1+cu130,0ef986d18fa0,50264,4096,768,torch.float16,53.7577,17.648
+2026-12-14 13:12,bf47e98-dirty,Tesla T4,2.14.1+cu130,0ef986d18fa0,50304,4096,768,torch.float16,51.9079,18.291

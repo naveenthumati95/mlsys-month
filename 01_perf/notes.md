@@ -118,7 +118,8 @@ The hand-written attention creates (B, nh, T, T) tensors in every layer, and aut
 - R3's measured peak is 6.96 GB, so the prediction is that **R4's peak lands around 2.1–4.8 GB, with a best guess of about 3.3 GB**.
 - If only one T×T tensor per layer actually survives in the compiled graph (Inductor can save just the probabilities, because the softmax backward needs only those), the saving halves to about 1.2–2.4 GB. The measured drop tells you which of the two is true.
 
-*Measured (fill after D4-b):* R4 peak = … GB, so the drop from R3 is … GB, which matches the … estimate.
+*Measured (T4, Dec 14, D4-b):* R4 peak = **4.54 GB**, so the drop from R3 (6.96 GB) is **2.42 GB**. That is exactly 24 fp16 tensors of shape (4, 12, 1024, 1024): 24 × 100.7 MB = 2.416 GB. So the "two tensors per layer survive" picture was right, but both of them were stored in fp16, not one fp16 and one fp32. The best guess of 3.3 GB was too low because it assumed the mix; the measured 4.54 GB sits inside the predicted 2.1–4.8 GB range, at the all-fp16 end.
+A plausible story for which two fp16 tensors they were (a guess, not checked in a trace): the fp16 scores from `q @ k^T`, which Inductor keeps so it can recompute the fp32 softmax during the backward pass instead of storing it, and the fp16 copy of the probabilities that autocast makes for the `att @ v` matmul, which that matmul's backward needs. Either way, SDPA removes all of them and keeps only a (B, nh, T) log-sum-exp vector per layer, which is 4 × 12 × 1024 × 4 bytes ≈ 0.2 MB.
 
 **Predict 2: how much faster will R5 (vocab 50304) make the whole step?**
 Only the lm_head matmul (and the cross-entropy over its V outputs) changes, so this is an Amdahl's-law question: a speedup on one part of the step only helps in proportion to that part's share of the time.
@@ -130,7 +131,8 @@ Only the lm_head matmul (and the cross-entropy over its V outputs) changes, so t
 - Prediction for the T4: **R5 is about 3% faster than R4** if the lm_head speeds up by a similar factor. The micro-benchmark (D4-c) measures s directly, so you can check both numbers. Treating f as a time share is only approximate, because the lm_head runs at a different efficiency than the rest of the step.
 - Note: at R5 the `mflops_tok` column uses V = 50,304, so MFU counts the 47 padded rows as useful work. That inflates MFU by about 0.03%, which is negligible.
 
-*Measured (fill after D4-b and D4-c):* R4 = … ms, R5 = … ms, so the step is …% faster. The micro-benchmark gives s = … (50257 → 50304).
+*Measured (T4, Dec 14, D4-b and D4-c):* R4 = **281.7 ms**, R5 = **266.1 ms**, so the step is **5.5% faster** (15.6 ms saved), almost twice the 3% prediction. The micro-benchmark gives **s = 80.2 / 51.9 = 1.55** for the lm_head alone (50257 → 50304), which is much bigger than the 1.13 inferred from the video, so the T4's cuBLAS is hit harder by the misaligned shape than the A100's.
+Plugging the measured s into the Amdahl formula predicts 1 − 0.27 × (1 − 1/1.55) = 0.905, which is a 9.5% faster step, so the real gain (5.5%) is only a bit more than half of what the micro-benchmark promises. Put in milliseconds: the micro-benchmark saves 28.3 ms per lm_head forward plus backward, but the full step only saves 15.6 ms. My best guess for the gap (not verified): Inductor has a shape-padding pass (`torch._inductor.config.shape_padding`) that can already pad badly aligned matmuls inside the compiled graph, so R4 was probably not paying the full misalignment cost; it was paying for extra pad and slice copies instead, and R5 removes those. You could test this by running R4 again with that option turned off, but it is not needed for Week 1.
 
 ## Day 4 theory notes: understanding checks
 *(Written by Claude on Dec 14 at Mate's request, so these are **not closed book**. Cover each answer, try it yourself first, then compare. The online-softmax code in `01_perf/online_softmax.py` was also written by Claude; rewrite it yourself from check 1 when you revise.)*
@@ -171,7 +173,7 @@ In the paper's notation, N is the sequence length (our T), d is the head dimensi
 
 **4. Why does the T4 get the memory-efficient kernel and not flash?**
 PyTorch's flash backend is built from the FlashAttention-2 kernels, which are compiled only for compute capability 8.0 and newer (A100, RTX 30xx and later). Those kernels rely on Ampere features: the newer tensor-core instructions for fp16/bf16, asynchronous copies from global memory into shared memory (`cp.async`, which lets loading the next tile overlap with computing on the current one), and more shared memory per SM. The T4 is a Turing GPU with compute capability 7.5, so it has none of the asynchronous-copy hardware and only 64 KB of shared memory per SM. When flash is unavailable, `F.scaled_dot_product_attention` falls back to the **memory-efficient** backend, which comes from xFormers and is built on CUTLASS. It uses the same idea (tiles plus online softmax, never storing the T×T matrix) and supports much older GPUs, but it is not as fast as FlashAttention-2.
-*Verify (D4-d, `sdpa_backend_check.py`):* FLASH_ATTENTION … (expected: fails with a "no available kernel" style error), EFFICIENT_ATTENTION … (expected OK), MATH … (expected OK), default kernel name: … (expected to contain "efficient" or "cutlass"/"fmha").
+*Verify (D4-d, `sdpa_backend_check.py`):* FLASH_ATTENTION … (expected: fails with a "no available kernel" style error), EFFICIENT_ATTENTION … (expected OK), MATH … (expected OK), default kernel name: … (expected to contain "efficient" or "cutlass"/"fmha"). *(Still open on Dec 14: the D4-d output is only printed in Colab, not saved to a CSV, so paste it here. The R4 row is indirect evidence that a fused kernel ran, because the T×T tensors disappeared from peak memory.)*
 
 **5. Why 50304 and not 50260? Tile versus wave quantization.**
 Each number written as a power of 2 times an odd number:
@@ -186,7 +188,8 @@ Each number written as a power of 2 times an odd number:
 
 *So what does padding fix?* **Alignment.** With fp16, a row of the (4096, V) logits matrix is V × 2 bytes long. For V = 50257 that is 100,514 bytes, which is not a multiple of 16, so the rows don't start on 16-byte boundaries. Tensor-core kernels want every dimension and leading stride to be a multiple of 8 fp16 elements (16 bytes) so they can use full-width vector loads and stores; NVIDIA's matmul guide recommends multiples of 8 for fp16. When that isn't true, cuBLAS has to pick a slower, more general kernel. 50260 is only a multiple of 4 (8 bytes), so it still isn't enough. 50264 is the smallest value above 50257 that restores 16-byte alignment, and 50304 = 128 × 393 also makes V an exact multiple of the common tile widths (64 and 128), so no tile ever needs bounds checks. "Nice" powers of two cover every alignment a kernel might want.
 *Prediction for D4-c:* 50257 and 50260 are the slow ones, and 50264 is about as fast as 50304. If that holds, the win is alignment and kernel selection, not tile count.
-*Verify (D4-c):* 50257: … ms, 50260: … ms, 50264: … ms, 50304: … ms.
+*Verify (D4-c, T4 fp16, M = 4096, C = 768, forward + backward):* 50257: **80.2 ms** (11.8 TFLOP/s), 50260: **64.6 ms** (14.7 TFLOP/s), 50264: **53.8 ms** (17.6 TFLOP/s), 50304: **51.9 ms** (18.3 TFLOP/s).
+The prediction mostly holds. 50257 is the slowest by far, 50264 is within 3.6% of 50304, and the amount of extra work is the same 393 tiles for all four, so the differences come from alignment and kernel choice, not from tile or wave counts. The new detail is that 50260 sits in the middle (24% slower than 50304, but 19% faster than 50257): a row length that is a multiple of 4 elements (8 bytes) lets cuBLAS use a better kernel than odd V does, but it still needs a multiple of 8 elements (16 bytes) to get the fast one. So speed goes up step by step with alignment: 2 bytes, then 8 bytes, then 16 bytes, and then a small extra gain at 50304 where V is also an exact multiple of the 128-wide tile.
 
 **6.** See checkpoint 3b below.
 
@@ -195,7 +198,7 @@ Each number written as a power of 2 times an odd number:
 
 50257 is odd, so the lm_head's vocabulary dimension, and the row length of its (B·T, V) logits in fp16, is not a multiple of 8 elements (16 bytes); tensor-core matmul kernels then can't use their aligned, full-width loads and stores, cuBLAS falls back to a slower general kernel, and the last 128-wide tile is only partly used. Padding to 50304 = 128 × 393 adds just 0.09% more FLOPs (47 extra rows that are never a target, whose logits the model quickly learns to push down), but makes the biggest matmul in GPT-2 small, about 27% of all its FLOPs, alignment- and tile-friendly, so the whole step gets a few percent faster.
 
-*Verify (Day 4):* lm_head micro-bench 50257: … ms vs 50304: … ms (s = …); R4 → R5: … ms → … ms (…% faster, prediction ≈ 3%). 50304 = 2⁷ × 393, 50257 = 29 × 1733 (odd).
+*Verify (Day 4, T4):* lm_head micro-bench 50257: 80.2 ms vs 50304: 51.9 ms (s = 1.55); R4 → R5: 281.7 ms → 266.1 ms (5.5% faster, prediction ≈ 3%). The gain is bigger than predicted because the T4 punishes the misaligned shape more than the A100 in the video did, and smaller than Amdahl with s = 1.55 would give (9.5%), probably because Inductor already pads part of the misalignment away at R4 (a guess). 50304 = 2⁷ × 393, 50257 = 29 × 1733 (odd).
 
 ## 4. Open question: 2,217 tok/s at B=8 vs 812 tok/s at B=4 (MPS)
 *(Written up with Claude on Dec 9 after the sweep, so this one is **not closed book**. Re-explain it from memory in 3 sentences on Day 6.)*

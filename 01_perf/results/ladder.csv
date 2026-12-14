@@ -6,3 +6,6 @@ date,commit,device,torch,host,rung,tag,B,T,tf32,amp,compile,attn,vocab,fused_ada
 2026-12-10 11:54,f5c580d-dirty,Tesla T4,2.14.1+cu130,f5927543fcbe,0,T4 day2 R0 again (drift check),4,1024,False,none,False,manual,50257,False,20,1245.4,3289,9.74,0.0432,6.5045,854.4
 2026-12-12 11:26,4a57fce,Tesla T4,2.14.1+cu130,9dc4a7585d39,3,T4 day3,4,1024,True,auto,True,manual,50257,False,20,301.0,13606,6.96,0.1789,6.5045,854.4
 2026-12-12 11:27,4a57fce-dirty,Tesla T4,2.14.1+cu130,9dc4a7585d39,2,T4 day3 R2 again (drift check),4,1024,True,auto,False,manual,50257,False,20,461.0,8885,9.43,0.1168,6.5045,854.4
+2026-12-14 13:10,bf47e98,Tesla T4,2.14.1+cu130,0ef986d18fa0,4,T4 day4,4,1024,True,auto,True,sdpa,50257,False,20,281.7,14542,4.54,0.1912,6.5045,854.4
+2026-12-14 13:11,bf47e98-dirty,Tesla T4,2.14.1+cu130,0ef986d18fa0,5,T4 day4,4,1024,True,auto,True,sdpa,50304,False,20,266.1,15390,4.55,0.2024,6.5843,854.7
+2026-12-14 13:12,bf47e98-dirty,Tesla T4,2.14.1+cu130,0ef986d18fa0,3,T4 day4 R3 again (drift check),4,1024,True,auto,True,manual,50257,False,20,340.2,12038,6.96,0.1582,6.5045,854.4

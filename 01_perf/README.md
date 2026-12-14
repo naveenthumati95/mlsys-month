@@ -32,8 +32,11 @@ B=4 is the max for R0: 9.7 GB peak, and B=8 would need ~19 GB.
 | R0 again | drift check | 1,245 | 3,289 | 9.74 GB | 4.3% | — | 6.5045 |
 | R3 | + torch.compile (Dec 12) | **301** | **13,606** | 6.96 GB | 17.9% | **3.80×** | 6.5045 |
 | R2 again | drift check (Dec 12) | 461 | 8,885 | 9.43 GB | 11.7% | 2.48× | 6.5045 |
-| R4 | + SDPA (memory-efficient kernel on T4) | *pending: Colab D4-b* | | | | | |
-| R5 | + vocab 50304 | *pending: Colab D4-b* | | | | | |
+| R4 | + SDPA (memory-efficient kernel on T4, Dec 14) | **282** | **14,542** | **4.54 GB** | 19.1% | **4.06×** | 6.5045 |
+| R5 | + vocab 50304 (Dec 14) | **266** | **15,390** | 4.55 GB | 20.2% | **4.30×** | 6.5843 |
+| R3 again | drift check (Dec 14, ran last) | 340 | 12,038 | 6.96 GB | 15.8% | 3.37× | 6.5045 |
+
+Dec 14 notes. The R3 drift check came out 13% slower than R3 on Dec 12 (340 ms vs 301 ms), on a different Colab machine and as the last of three back-to-back runs, so Colab T4s vary by at least that much between sessions. That makes the R4 gain uncertain: SDPA saved between 6% of step time (compared with Dec 12's R3) and 17% (compared with today's R3). The memory result is solid either way, because peak memory does not drift: SDPA removed exactly 2.42 GB, which is 24 fp16 (4, 12, 1024, 1024) attention tensors (two per layer). R5's final loss differs only because the padded vocabulary changes the shape of the embedding, so the random initialisation draws different numbers; R0 to R4 all match to 4 decimals, which shows those rungs compute the same function.
 Drift: the second R0 run was 8.7% slower (T4 power/thermal limits or shared host) → trust ratios more than absolute numbers. R2/R0 = 2.4–2.6×. R3/R2 = 1.53× (vs the same-session R2 at 461 ms; 1.59× vs Day 2's 479).
 
 ### Roofline: 4096² matmul vs tanh-GELU
@@ -61,13 +64,14 @@ MPS baseline (B=4, T=256, R0, Dec 9): 492.8 ms/step, 2,078 tok/s, ~4.6 GB, MFU 3
 Compile leaves the GEMMs alone and halves everything else through fusion. The GPU is never idle, so this is about bytes, not launch overhead (details in notes §3a).
 
 ## Day log
-- **Day 4 (Dec 12–14):** FlashAttention §1–3.1 + Theorem 2 read; online softmax and tile/wave quantization worked through in the notes. `GPTConfig.attn_impl` ("manual" default, "sdpa" for R4), `tests/test_attn_sdpa.py` (same weights → logits and grads match), `01_perf/online_softmax.py` (exact blockwise softmax, matches to ~2e-7), `lmhead_bench.py`, `sdpa_backend_check.py`. Predictions + checks 1–6 + checkpoint 3b in notes (written by Claude, not closed book). **R4/R5 T4 rows pending** (Colab cells D4-a → D4-e).
+- **Day 4 (Dec 12–14):** FlashAttention §1–3.1 + Theorem 2 read; online softmax and tile/wave quantization worked through in the notes. `GPTConfig.attn_impl` ("manual" default, "sdpa" for R4), `tests/test_attn_sdpa.py` (same weights → logits and grads match), `01_perf/online_softmax.py` (exact blockwise softmax, matches to ~2e-7), `lmhead_bench.py`, `sdpa_backend_check.py`. Predictions + checks 1–6 + checkpoint 3b in notes (written by Claude, not closed book). **T4 results (Dec 14): R4 SDPA = 282 ms and 4.54 GB peak (−2.42 GB, exactly 24 fp16 T×T tensors), R5 vocab 50304 = 266 ms (5.5% faster, 4.30× over R0).** lm_head micro-bench: 80.2 ms at 50257 vs 51.9 ms at 50304 (1.55×), with 50264 within 4% of 50304, so alignment is what matters. The SDPA backend printout (D4-d) has not been pasted into the notes yet.
 - **Day 3 (Dec 11–12, Colab T4):** profiler wired into `bench.py`, `torch.compile` + `record_function` labels, R2 vs R3 traces. **R3 compile = 1.53× over R2 (301 ms, 3.8× over R0)**. GEMM time unchanged, non-GEMM time halved, GPU idle ≈ 1%.
 - **Day 2 (Dec 9–10, Mac + Colab T4):** roofline bench (checkpoint 2 verified), precision rungs R0–R2 on T4. **fp16 autocast = 2.4× on T4**; TF32 is a null rung there.
 - **Day 1 (Dec 8–9, Mac):** `mlsys/perf.py` (StepTimer, flops_per_token, mfu, MemTracker), `tests/test_perf.py`, `bench.py` rung 0, MPS B sweep. Checkpoint 1 (FLOPs/token) closed book ✅, checkpoint 4 (B=4 vs B=8) explained + verified ✅. **Real MPS baseline: ~2,100 tok/s at B=4, T=256 (not 812).**
 
 ## Gotchas hit
 - Day 4: `F.scaled_dot_product_attention` returns **(B, nh, T, hs)**, the same layout as `att @ v`, so the `transpose(1, 2).contiguous().view(B, T, C)` that re-assembles the heads is still needed after it. Dropping it trips the `(B, T, C)` shape assert.
+- Day 4: Colab T4s differ by 10% or more between sessions (R3 was 301 ms on Dec 12 and 340 ms on Dec 14), so only compare rungs measured in the same session, and run a drift check. Peak memory doesn't drift, so memory comparisons across days are safe.
 - Day 4: replacing the hand-written attention outright would break HF parity and the Bridge baseline. Ladder switches go behind a `GPTConfig` flag (`attn_impl`) whose default reproduces GPT-2 exactly; `tests/test_attn_sdpa.py` proves the two paths compute the same function (logits and gradients) with the same weights.
 - Day 3: count kernels only from trace events with `cat == "kernel"`. Counting every slice on the GPU-side rows (or CPU ops) gives numbers 3–6× too big.
 - Day 3: at B=4, T=1024 eager R2 is **not** overhead-bound (GPU idle ~1%), so compile's win comes from fusion cutting HBM traffic, not from fewer launch gaps. AdamW's `multi_tensor_apply` (~46 ms/step) is untouched by compile (Day 5 target).
