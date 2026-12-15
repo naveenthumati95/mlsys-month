@@ -23,7 +23,7 @@ Data: `data/input.txt` (tinyshakespeare, gitignored). HF weights live in `~/.cac
 |---|---|---|---|
 | Bridge (Dec 5–8) | [00_bridge](00_bridge/) | done ✅ (`bridge-done`) | HF logits max abs diff 1.1e-4; GPT-2 fine-tune val 3.22 |
 | 1: where the time goes | [01_perf](01_perf/) | done ✅ (`week1-done`) | GPT-2 124M speedup ladder: **A100 11.8× (1,002 → 85 ms/step, 193k tok/s, MFU 53%)**, T4 4.9× (1,199 → 243 ms); every rung predicted before measuring |
-| 2: kernels | 02_kernels | – | – |
+| 2: kernels | [02_kernels](02_kernels/) | in progress (Dec 15–19) | – |
 | 3: distributed | 03_distributed | – | – |
 | 4: inference | 04_inference | – | – |
 
