@@ -235,6 +235,35 @@ Where the remaining 13% probably went (a guess, R6 was not traced): the fused ke
 
 *Sanity checks from the logs.* The decay split prints 50 decay tensors with 124,318,464 parameters and 98 no-decay tensors with 121,344 parameters, which adds up to 124,439,808, exactly GPT-2 small. No run printed `norm inf`. GradScaler's starting scale of 65,536 never overflowed in 30 steps, so no step was skipped. The step-0 loss (10.93) and step-0 norm (31.12 at vocab 50257, 30.43 at 50304) are the same across every rung to 4 or 5 digits, and R5 and R6 still agree to 5 digits at step 2, so every rung starts from the same function. The small loss differences by step 29 (6.49 to 6.54) come from the order of floating-point operations, which differs between fp32 and fp16, eager and compiled, and foreach and fused, and the differences grow over the steps.
 
+## Day 6 predictions (A100 SXM 80 GB, B=16, T=1024)
+*(Written by Claude on Dec 15 at Mate's request, so this is **not closed book**. Re-derive one rung yourself before the run, and compare everything after it.)*
+
+**Step 1: the ideal time per rung.** One step is B·T = 16 × 1024 = 16,384 tokens, and each token costs 854.4 MFLOPs (your Day 1 formula at T = 1024), so one step is 854.4·10⁶ × 16,384 ≈ **14.0 TFLOP**. Dividing by each rung's peak gives the time at 100% of peak: **718 ms** for R0 (fp32 on the normal CUDA cores, 19.5 TFLOP/s), **89.7 ms** for R1 (TF32 tensor cores, 156 TFLOP/s) and **44.9 ms** for R2 and above (bf16 tensor cores, 312 TFLOP/s).
+
+**Step 2: a model of where the time goes.** A single MFU guess per rung hides the main lesson, so the step is split into three parts, each estimated separately:
+- **M, the matmuls**, which are compute-bound: 14.0 TFLOP divided by the throughput cuBLAS actually reaches. Assumed: 80% of peak for fp32 (SGEMM is very mature), 60% for TF32 and bf16 (GPT-2's 768-wide matrices are too small to reach the large-matrix numbers). So M = **897 ms** for fp32, **150 ms** for TF32 and **75 ms** for bf16.
+- **O, everything else in forward and backward** (layernorm, GELU, softmax, residual adds, dtype casts): memory-bound, so O = bytes moved ÷ bandwidth. The bytes come from the T4. On the T4 at R0, the matmuls take about 3.5 TFLOP / 4.34 TFLOP/s ≈ 806 ms (4.34 is what your roofline bench measured for fp32), the optimizer about 47 ms, so the rest is 1,199 − 806 − 47 ≈ 346 ms, which at 242 GB/s is about **84 GB per step at B = 4 in fp32**. The R2 trace gives the autocast number directly: 288 − 52 = 236 ms of non-matmul work, or about **57 GB** (autocast moves 1.46× fewer bytes, not 2×, because softmax and layernorm stay in fp32 and autocast adds cast kernels). B = 16 moves 4 times as many bytes, and the A100 is assumed to reach about 1.5 TB/s on these kernels (75% of 2.0 TB/s). That gives O = 335 GB / 1.5 TB/s ≈ **223 ms** in fp32 and 229 GB / 1.5 TB/s ≈ **153 ms** under autocast.
+- **P, the optimizer plus clipping**: on the A100 there is no GradScaler (bf16 has the range of fp32), so foreach AdamW is about 80 B per parameter plus 12 B for clipping = 92 B × 124 M ≈ 11.4 GB → **7.6 ms**. Fused AdamW is 28 + 12 = 40 B per parameter ≈ 5.0 GB → **3.3 ms**.
+
+**Step 3: each rung.**
+| Rung | ideal ms | model (M + O + P) | predicted ms | tok/s | MFU vs 312 TF | vs R0 | reason |
+|---|---|---|---|---|---|---|---|
+| R0 fp32 | 718 | 897 + 223 + 8 | **≈ 1,130** | 14.5k | 4.0% | 1.0× | fp32 SIMT matmuls dominate (80% of the step) |
+| R1 TF32 | 89.7 | 150 + 223 + 8 | **≈ 380** | 43k | 11.8% | 3.0× | matmuls 6× faster, but O is untouched, so only 3× overall (Amdahl) |
+| R2 bf16 | 44.9 | 75 + 153 + 8 | **≈ 235** | 70k | 19.1% | 4.8× | matmuls 2× faster again; O shrinks 1.46×; now O is 65% of the step |
+| R3 compile | 44.9 | 75 + 64 + 8 | **≈ 146** | 112k | 30.7% | 7.7× | fusion cut O by 2.4× on the T4 (236 → 99 ms), same factor here |
+| R4 SDPA (flash) | 44.9 | R3 − 26 | **≈ 120** | 136k | 37.3% | 9.4× | no (16, 12, 1024, 1024) tensors: each is 403 MB in bf16, about 8 passes per layer × 12 layers ≈ 39 GB less traffic ≈ 26 ms |
+| R5 vocab 50304 | 44.9 | R4 − 2 | **≈ 118** | 139k | 38.0% | 9.6× | the lm_head is 27% of M ≈ 20 ms; with the video's s ≈ 1.13 (the A100 is punished less than the T4's 1.55) it saves ≈ 2.3 ms |
+| R6 fused AdamW | 44.9 | R5 − 4 | **≈ 114** | 144k | 39.4% | 9.9× | 11.4 → 5.0 GB of optimizer traffic saves ≈ 4.3 ms |
+
+Using the T4 ratios directly, as the plan suggested, gives R3 ≈ 159 ms (235 / 1.48), R4 ≈ 124 ms (146 / 1.17) and R6 ≈ 108 ms (118 / 1.09). The model differs in two places, with reasons. R3 is lower than 159 because the non-matmul part O is a bigger share of the A100 step (65% at R2, against about 50% on the T4), so fusing it pays off more. R6 is higher than 108 because the optimizer is a much smaller share of the A100 step (8 ms of 118, about 7%, against 52 of 264, about 20%, on the T4), and there's no GradScaler unscale pass to remove.
+
+**The big picture.** The whole ladder should give about **10×** on the A100, against 4.9× on the T4. The difference is mostly the precision step: the A100's bf16 tensor cores are 16× its fp32 cores (312 vs 19.5), while the T4's fp16 tensor cores are only 8× (65 vs 8.1).
+
+**Cross-check against the video (Karpathy, A100 SXM 80 GB, same B and T, older torch, roughly):** fp32 ~1,000 ms, TF32 ~333, bf16 ~300, compile ~130, flash ~96, vocab ~93, fused AdamW ~90. The model agrees within about 15% everywhere except **R2 (235 predicted vs ~300)**. If R2 lands near 300 ms, then the 1.46× byte reduction from autocast, measured on the T4, doesn't carry over. The likely reason is that at B = 16 the fp32 softmax over the (16, 12, 1024, 1024) scores and the casts around it are a bigger share of the traffic. The later rungs (R4 to R6) are predicted 20–25% slower than the video. That's the other number to explain after the run: either flash attention removes more than 26 ms, or the matmuls reach more than 60% of peak.
+
+*Measured (fill after the A100 run):* R0 … / R1 … / R2 … / R3 … / R4 … / R5 … / R6 … ms.
+
 ## 4. Open question: 2,217 tok/s at B=8 vs 812 tok/s at B=4 (MPS)
 *(Written up with Claude on Dec 9 after the sweep, so this one is **not closed book**. Re-explain it from memory in 3 sentences on Day 6.)*
 
