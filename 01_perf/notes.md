@@ -262,7 +262,29 @@ Using the T4 ratios directly, as the plan suggested, gives R3 ≈ 159 ms (235 / 
 
 **Cross-check against the video (Karpathy, A100 SXM 80 GB, same B and T, older torch, roughly):** fp32 ~1,000 ms, TF32 ~333, bf16 ~300, compile ~130, flash ~96, vocab ~93, fused AdamW ~90. The model agrees within about 15% everywhere except **R2 (235 predicted vs ~300)**. If R2 lands near 300 ms, then the 1.46× byte reduction from autocast, measured on the T4, doesn't carry over. The likely reason is that at B = 16 the fp32 softmax over the (16, 12, 1024, 1024) scores and the casts around it are a bigger share of the traffic. The later rungs (R4 to R6) are predicted 20–25% slower than the video. That's the other number to explain after the run: either flash attention removes more than 26 ms, or the matmuls reach more than 60% of peak.
 
-*Measured (fill after the A100 run):* R0 … / R1 … / R2 … / R3 … / R4 … / R5 … / R6 … ms.
+*Measured (A100 SXM4 80 GB, RunPod, torch 2.8.0, Dec 15, one session; R5 drift check 88.9 vs 88.7 ms, so the session was stable):*
+
+| Rung | predicted ms | measured ms | error | Karpathy (video) |
+|---|---|---|---|---|
+| R0 fp32 | 1,130 | **1,002** | −11% | ~1,000 |
+| R1 TF32 | 380 | **336** | −12% | ~333 |
+| R2 bf16 | 235 | **293** | **+25%** | ~300 |
+| R3 compile | 146 | **126** | −14% | ~130 |
+| R4 flash | 120 | **91.6** | **−24%** | ~96 |
+| R5 vocab 50304 | 118 | **88.7** | −25% (but the step itself: −2.9 ms vs −2.3 predicted) | ~93 |
+| R6 fused AdamW | 114 | **85.0** | −25% (but the step itself: −3.7 ms vs −4.3 predicted) | ~90 |
+
+What the traces (`a100_r2_eager.json`, `a100_r3_compiled.json`) say about the two big misses:
+
+**R2 was slower than predicted (293 vs 235 ms) for two reasons, and the trace shows both.** First, the matmuls took 106 ms, not 75. Of that, 48.6 ms is just the three lm_head matmuls (forward, and the two in backward), which cuBLAS ran on `cutlass_75_tensorop_bf16_s1688gemm_bf16_256x128_*_align1`. That is a Turing-generation fallback kernel with alignment 1, picked because V = 50,257 is odd, so the rows aren't 16-byte aligned. It is the Day 4 alignment lesson again, but much bigger on the A100. Second, the non-matmul part was 168 ms, not 153. Autocast keeps softmax in fp32, so each layer writes and reads fp32 (16, 12, 1024, 1024) tensors of 805 MB, and it adds 54 ms per step of pure dtype-conversion copies (`direct_copy_kernel` and `bfloat16_copy_kernel`, about 320 launches per step). The 1.46× byte saving measured on the T4 was too optimistic at B = 16.
+
+**R3 to R6 were faster than predicted because compile did more on the A100 than on the T4.** Compile cut the non-matmul time from 168 to 43 ms (3.9×, against 2.4× on the T4), because the copies and the fp32 softmax that hurt R2 are exactly what fusion removes. It also cut the matmul time from 106 to 73 ms: in the compiled trace the lm_head runs on Ampere `s16816gemm` kernels, because Inductor's shape-padding pass pads V to an aligned size inside the graph. That is the Day 4 guess, now confirmed. Two more confirmations come from peak memory:
+- R3 → R4 dropped **9.67 GB**, which is exactly 24 bf16 tensors of (16, 12, 1024, 1024) at 403 MB each. That's two per layer, the same count as the T4's 2.42 GB at B = 4. Flash attention never stores them.
+- R4 → R5 dropped **1.62 GB**, which is one bf16 copy of padded logits (16,384 × 50,304 × 2 bytes = 1.65 GB). At R4, Inductor was padding the lm_head every step with an extra copy, and R5 makes that unnecessary. That's why R5 only gains 3% here. (On the T4, R5 freed no memory, so Inductor probably did not pad there, and the gap noted on Day 4 is still open.)
+
+**R5 and R6 were predicted well as differences.** R5 saved 2.9 ms (predicted 2.3) and R6 saved 3.7–3.9 ms (predicted 4.3). The foreach optimizer kernels take 7.37 ms per step in the traces against the predicted 7.6 ms, so the bytes-per-parameter model of the optimizer works on both GPUs. Their absolute times are 25% off only because they inherit R4's lower starting point.
+
+**R0 and R1 (−11%):** the A100's memory-bound kernels ran faster than the assumed 1.5 TB/s, or SGEMM beat 80% of peak, or both. There is no R0 trace, so the two can't be separated.
 
 ## 4. Open question: 2,217 tok/s at B=8 vs 812 tok/s at B=4 (MPS)
 *(Written up with Claude on Dec 9 after the sweep, so this one is **not closed book**. Re-explain it from memory in 3 sentences on Day 6.)*
