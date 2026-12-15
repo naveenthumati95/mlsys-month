@@ -1,26 +1,23 @@
 """
-Week 1 speedup-ladder harness. One run = warmup steps (untimed) + timed steps -> ONE CSV row.
+Speedup-ladder harness for GPT-2 124M. One run = warmup steps (untimed) + timed steps -> ONE CSV row.
 
 Run from mlsys-month/:
-  # Day 1 (Mac): rung 0 + the batch sweep for the open question
-  for B in 1 2 4 8; do python 01_perf/bench.py --rung 0 --B $B --T 256 --csv 01_perf/results/mps_batch_sweep.csv; done
-  # Day 2+ (T4 / A100): one rung at a time, same B/T for the whole ladder on a device
+  # one rung (same B/T for the whole ladder on a device)
   python 01_perf/bench.py --rung 2 --B 4 --T 1024
-  # any rung, but override one flag (e.g. R3 without compile = R2 + nothing):
+  # any rung with one flag overridden (e.g. R3 without compile)
   python 01_perf/bench.py --rung 3 --no-compile --tag "R3 minus compile"
+  # Mac batch sweep (MPS, rung 0)
+  for B in 1 2 4 8; do python 01_perf/bench.py --rung 0 --B $B --T 256 --csv 01_perf/results/mps_batch_sweep.csv; done
+  # the whole ladder + drift check + traces: 01_perf/run_ladder.sh
 
 Rungs are cumulative (see RUNGS). Model-side changes go through GPTConfig (attn_impl, vocab_size);
 everything else (precision, compile, optimizer) wraps the model here, so gpt.py's defaults and the HF
 parity test never change.
 
-Day 1: only the rung-0 path (the TODO(Day 1) blocks). The other TODOs carry the day they're for.
-
-Day 5: every rung now runs a real GPT-2 training step from mlsys/train.py: AdamW with decay groups
-(weight decay 0.1 on matrices only, betas 0.9/0.95), warmup + cosine LR, global-norm clipping at 1.0,
-and optional gradient accumulation (--grad_accum k: k micro-batches of B per optimizer step).
-R6 changes only one thing: --fused_adam. Rows from before Day 5 used plain AdamW without clipping,
-so compare R5 vs R6 from the same run_ladder.sh session, not against older rows.
-  # gradient accumulation check (Measure 2): the "norm" printed at step 0 must match between these two
+Every rung runs a real GPT-2 training step from mlsys/train.py: AdamW with decay groups (weight decay
+0.1 on matrices only, betas 0.9/0.95), warmup + cosine LR, global-norm clipping at 1.0, and optional
+gradient accumulation (--grad_accum k: k micro-batches of B per optimizer step). R6 changes only
+--fused_adam. Gradient-accumulation check: the "norm" printed at step 0 must match between
   python 01_perf/bench.py --rung 0 --B 4 --grad_accum 1 --warmup 0 --steps 1 --csv /tmp/accum.csv
   python 01_perf/bench.py --rung 0 --B 1 --grad_accum 4 --warmup 0 --steps 1 --csv /tmp/accum.csv
 """
@@ -36,15 +33,15 @@ from mlsys.perf import (MemTracker, StepTimer, append_csv, flops_per_token, mfu,
                         pick_device, run_info)
 from mlsys.train import configure_optimizers, forward_backward, get_lr
 
-# Cumulative: rung k = rung k-1 + these overrides.  (given: bookkeeping, not a learning target)
+# Cumulative: rung k = rung k-1 + these overrides.
 RUNGS = {
-    0: dict(),                                  # fp32 eager, hand-written attention, vocab 50257, plain AdamW
-    1: dict(tf32=True),                         # Day 2: TF32 matmuls (null rung on T4: Turing has no TF32)
-    2: dict(amp="auto"),                        # Day 2: bf16 autocast on Ampere+, fp16 + GradScaler on T4
-    3: dict(compile=True),                      # Day 3
-    4: dict(attn="sdpa"),                       # Day 4
-    5: dict(vocab=50304),                       # Day 4
-    6: dict(fused_adam=True),                   # Day 5
+    0: dict(),                   # fp32 eager, hand-written attention, vocab 50257, foreach AdamW
+    1: dict(tf32=True),          # TF32 matmuls (a null rung on the T4: Turing has no TF32)
+    2: dict(amp="auto"),         # bf16 autocast on Ampere+, fp16 + GradScaler on the T4
+    3: dict(compile=True),       # torch.compile
+    4: dict(attn="sdpa"),        # F.scaled_dot_product_attention (flash on sm80+, memory-efficient on the T4)
+    5: dict(vocab=50304),        # vocab padded to 128 x 393
+    6: dict(fused_adam=True),    # fused AdamW
 }
 DEFAULTS = dict(tf32=False, amp="none", compile=False, attn="manual", vocab=50257, fused_adam=False)
 
@@ -65,7 +62,7 @@ def get_args():
     p.add_argument("--n_embd", type=int, default=768)
     p.add_argument("--B", type=int, default=4)
     p.add_argument("--T", type=int, default=1024)
-    # optimizer / step (Day 5). Same for every rung, so only --fused_adam differs at R6.
+    # optimizer / step: the same for every rung, so only --fused_adam differs at R6
     p.add_argument("--lr", type=float, default=6e-4, help="max LR (GPT-3 small); min LR = 10%% of it")
     p.add_argument("--lr_warmup", type=int, default=10, help="LR warmup steps (linear), then cosine to the end of the run")
     p.add_argument("--weight_decay", type=float, default=0.1)
@@ -76,7 +73,7 @@ def get_args():
     p.add_argument("--steps", type=int, default=20, help="timed steps")
     p.add_argument("--csv", default="01_perf/results/ladder.csv")
     p.add_argument("--tag", default="", help="free-text note in the CSV row")
-    p.add_argument("--trace", default=None, help="Day 3: write a Chrome trace to this path")
+    p.add_argument("--trace", default=None, help="write a Chrome trace of 3 timed steps to this path")
     p.add_argument("--device", default=None)
     p.add_argument("--seed", type=int, default=1337)
     args = p.parse_args()
@@ -96,11 +93,10 @@ def get_args():
 def resolve_amp(amp: str, device: str) -> tuple[torch.dtype | None, bool]:
     """
     -> (autocast dtype or None, use_grad_scaler)
-    TODO (Day 2):
       'none' -> (None, False)
-      'auto' -> bf16 if torch.cuda.is_bf16_supported() (Ampere+), else fp16
-      'fp16' -> (torch.float16, True)   Q: why does fp16 need a GradScaler and bf16 doesn't?
-      'bf16' -> (torch.bfloat16, False)
+      'auto' -> bf16 on Ampere+ (sm80+), else fp16 + GradScaler
+      'fp16' -> (torch.float16, True)    fp16 has 5 exponent bits: small gradients underflow without loss scaling
+      'bf16' -> (torch.bfloat16, False)  bf16 has fp32's 8 exponent bits: no scaler needed
     """
     if amp == "none":
         return None, False
@@ -115,28 +111,13 @@ def resolve_amp(amp: str, device: str) -> tuple[torch.dtype | None, bool]:
     elif amp == "bf16":
         return torch.bfloat16, False
 
+
 def make_profiler(trace_path: str | None, device: str, skip_first: int = 0):
     """
-    Day 3: a torch.profiler context for the TIMED steps, or a do-nothing context if no --trace.
-    (Written for you after the Dec 11 theory-first switch. Read it against Lecture 1; the original sketch:)
-
-      if trace_path is None: return contextlib.nullcontext(None)
-      activities = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if device.startswith("cuda") else [])
-      return torch.profiler.profile(
-          activities=activities,
-          schedule=torch.profiler.schedule(wait=1, warmup=2, active=3),   # skip 1, warm 2, record 3 steps
-          on_trace_ready=lambda p: p.export_chrome_trace(trace_path),
-          record_shapes=True, with_stack=False,
-      )
-    Then in main():
-      - wrap the loop:  with make_profiler(args.trace, device) as prof:
-      - at the END of each step:  if prof is not None: prof.step()
-      - after the loop, if prof is not None: print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=15))
-    Notes:
-      - the profiler adds overhead: a --trace run's ms/step is NOT a ladder number. Use --csv /tmp/trace.csv for it.
-      - open the .json in https://ui.perfetto.dev (drag & drop). Look at the GPU stream: kernel names, gaps, how many
-        kernels per step. Wrap regions with torch.profiler.record_function("forward") etc. to label them.
-      - keep traces in 01_perf/traces/ (gitignored); they can be 100+ MB.
+    A torch.profiler context for the timed steps, or a do-nothing context if no --trace.
+    - The profiler adds overhead: a --trace run's ms/step is not a ladder number (use --csv /tmp/trace.csv).
+    - Open the .json in https://ui.perfetto.dev. Regions are labelled forward / backward / optimizer.
+    - Keep traces in 01_perf/traces/ (gitignored); they can be 100+ MB.
     """
     if trace_path is None:
         return contextlib.nullcontext(None)
@@ -147,12 +128,12 @@ def make_profiler(trace_path: str | None, device: str, skip_first: int = 0):
     os.makedirs(os.path.dirname(trace_path) or ".", exist_ok=True)
     return profile(
         activities=activities,
-        # skip the untimed warmup steps (compile, allocator growth), wait 1, 1 profiler-warmup step
-        # (profiler start-up cost lands here), then RECORD 3 steps -> needs --steps >= 5.
+        # skip the untimed warmup steps (compile, allocator growth), wait 1, 1 profiler-warmup step,
+        # then record 3 steps -> needs --steps >= 5.
         # (wait=0 silently records nothing in torch 2.14/2.15, hence wait=1; repeat=1 = one cycle, so the table keeps its events)
         schedule=schedule(skip_first=skip_first, wait=1, warmup=1, active=3, repeat=1),
-        on_trace_ready=lambda p: p.export_chrome_trace(trace_path),   # the .json you open in Perfetto
-        record_shapes=True,                                  # tensor shapes per op: lets you spot the big ones
+        on_trace_ready=lambda p: p.export_chrome_trace(trace_path),
+        record_shapes=True,                                  # tensor shapes per op
     )
 
 
@@ -165,60 +146,40 @@ def main():
 
     # ---- precision knobs ----
     if args.tf32:
-        # TODO (Day 2): one line. Q: what does "high" mean vs "highest"/"medium"?
-        torch.set_float32_matmul_precision("high")
+        torch.set_float32_matmul_precision("high")   # "high" = TF32 tensor cores for fp32 matmuls
     amp_dtype, use_scaler = resolve_amp(args.amp, device)
 
-    # ---- model ----
-    # TODO (Day 1): build a SCRATCH-init GPT (no HF download; the ladder measures speed, not quality):
-    #   GPTConfig(block_size=max(1024, args.T), vocab_size=args.vocab, n_layer=..., n_head=..., n_embd=...)
-    #   (Day 4 adds attn_impl=args.attn to GPTConfig; until then assert args.attn == "manual")
-    #   model.to(device); model.train()
-    model = GPT(GPTConfig(block_size=max(1024,args.T), vocab_size=args.vocab, n_layer=args.n_layer, n_head=args.n_head, n_embd=args.n_embd,
-                          attn_impl=args.attn))   # Day 4: R4 switches to "sdpa"; R5 sets vocab 50304
+    # ---- model: scratch init (the ladder measures speed, not quality) ----
+    model = GPT(GPTConfig(block_size=max(1024, args.T), vocab_size=args.vocab, n_layer=args.n_layer,
+                          n_head=args.n_head, n_embd=args.n_embd, attn_impl=args.attn))
     model.to(device)
     model.train()
-    raw_model = model  # keep a handle to the un-compiled module (Day 3: compile returns a wrapper)
+    raw_model = model  # the un-compiled module (config, parameters); compile returns a wrapper
     if args.compile:
-        # TODO (Day 3): model = torch.compile(model)
-        #   - the first 1-2 steps compile (can take ~1 min on a T4): that's why --warmup exists. Print warmup ms.
-        #   - Q: why compile AFTER .to(device)? Why does raw_model still matter (config, state_dict)?
-        model = torch.compile(model)
+        model = torch.compile(model)  # the first step compiles (~1 min on a T4): that's what --warmup absorbs
 
     # ---- data + optimizer ----
     train_loader = DataLoaderLite(args.B, args.T, "train")
-    # Day 5: decay groups + fused switch (mlsys/train.py). Built from raw_model: same tensors as the compiled one.
+    # Built from raw_model: the same tensors as the compiled one.
     optimizer = configure_optimizers(raw_model, weight_decay=args.weight_decay, lr=args.lr, fused=args.fused_adam)
-    scaler = torch.amp.GradScaler("cuda") if use_scaler else None  # TODO (Day 2): torch.amp.GradScaler("cuda") if use_scaler
+    scaler = torch.amp.GradScaler("cuda") if use_scaler else None
 
     timer, mem = StepTimer(device), MemTracker(device)
     total = args.warmup + args.steps
 
     # ---- loop ----
-    # TODO (Day 1), per step:
-    #   if step == args.warmup: mem.start()          (peak memory over timed steps only)
-    #   timer.start()
-    #   x, y = next batch -> device
-    #   forward under the autocast context (Day 1: contextlib.nullcontext();
-    #       Day 2: torch.autocast(device_type=..., dtype=amp_dtype) when amp_dtype is not None)
-    #   mem.sample()                                  (MPS has no peak counter, see MemTracker)
-    #   zero_grad(set_to_none=True); backward; optimizer.step()   (Day 2: through the scaler if any)
-    #   ms = timer.stop()
-    #   print every step: f"step {step:3d} | loss {loss.item():.4f} | {ms:.0f} ms"  + " (warmup)" if step < warmup
-    #   Q: loss.item() forces a sync. Where in the step is it safe to call without distorting timing?
-    # Day 3: the profiler wraps the whole loop; it's a no-op context unless --trace is given.
-    # A traced run is slower (profiler overhead), so its CSV row is NOT a ladder number: use --csv /tmp/trace.csv.
+    # The profiler is a no-op context unless --trace is given.
     with make_profiler(args.trace, device, skip_first=args.warmup) as prof:
         for step in range(total):
-            if step == args.warmup: mem.start()
+            if step == args.warmup: mem.start()   # peak memory over the timed steps only
             timer.start()
             optimizer.zero_grad(set_to_none=True)
-            # Day 5: grad_accum micro-batches -> summed gradients (labels "forward"/"backward" are inside)
+            # grad_accum micro-batches -> summed gradients (the "forward"/"backward" labels are inside)
             loss = forward_backward(model, train_loader, args.grad_accum, device, amp_dtype, scaler)
             mem.sample()
             with torch.profiler.record_function("optimizer"):
                 if scaler is not None:
-                    scaler.unscale_(optimizer)        # clip the TRUE gradients, not the loss-scaled ones
+                    scaler.unscale_(optimizer)        # clip the true gradients, not the loss-scaled ones
                 norm = (torch.nn.utils.clip_grad_norm_(raw_model.parameters(), args.grad_clip)
                         if args.grad_clip > 0 else None)
                 lr = get_lr(step, args.lr, 0.1 * args.lr, args.lr_warmup, total)
@@ -229,25 +190,26 @@ def main():
                     scaler.update()
                 else:
                     optimizer.step()
-            ms = timer.stop()
+            ms = timer.stop()                         # loss.item() below syncs, so it goes after the timer
             suffix = " (warmup)" if step < args.warmup else ""
             norm_s = f" | norm {norm.item():.6f}" if norm is not None else ""
             print(f"step {step:3d} | loss {loss.item():.4f} | lr {lr:.2e}{norm_s} | {ms:.0f} ms{suffix}")
             if prof is not None:
-                prof.step()                       # tells the profiler schedule one step has finished
+                prof.step()                           # tells the profiler schedule one step has finished
     if prof is not None:
         sort_key = "cuda_time_total" if device.startswith("cuda") else "cpu_time_total"
         print(prof.key_averages().table(sort_by=sort_key, row_limit=20))
         print(f"[trace] wrote {args.trace}  -> drag it into https://ui.perfetto.dev")
 
-    # ---- results row (given once the loop works) ----
+    # ---- results row ----
     ms = timer.median_ms(skip=args.warmup)
     tok_s = args.B * args.T * args.grad_accum / (ms / 1e3)   # tokens per optimizer step / time
     fpt = flops_per_token(raw_model.config.n_layer, raw_model.config.n_embd, raw_model.config.vocab_size, args.T)
     peak = mem.peak()
     util = mfu(tok_s, fpt, peak_flops_for(device))
     row = run_info(device) | {
-        "rung": args.rung, "tag": (args.tag + (f" accum={args.grad_accum}" if args.grad_accum > 1 else "")).strip(), "B": args.B, "T": args.T,
+        "rung": args.rung, "tag": (args.tag + (f" accum={args.grad_accum}" if args.grad_accum > 1 else "")).strip(),
+        "B": args.B, "T": args.T,
         "tf32": args.tf32, "amp": args.amp, "compile": args.compile, "attn": args.attn,
         "vocab": args.vocab, "fused_adam": args.fused_adam, "steps": args.steps,
         "ms_step": round(ms, 1), "tok_s": round(tok_s), "peak_mem_gb": round(peak / 1e9, 2) if peak else "",

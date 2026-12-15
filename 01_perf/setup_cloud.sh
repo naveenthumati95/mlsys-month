@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Day 6: everything after the clone on a rented GPU (RunPod "PyTorch" template). ~2 min.
+# Everything after the clone on a rented GPU (RunPod "PyTorch" template). ~2 min.
 # Needs torch >= 2.4 (fused AdamW, flash SDPA, torch.compile all work there). On the pod's terminal:
 #   export GH_TOKEN=<fine-grained read-only token> GH_USER=<your github username>
 #   cd /workspace && git clone https://$GH_TOKEN@github.com/$GH_USER/mlsys-month.git && cd mlsys-month
 #   bash 01_perf/setup_cloud.sh
-# Then: B=16 T=1024 STEPS=50 TAG="A100 day6" PREFIX=a100 bash 01_perf/run_ladder.sh
+# Then: B=16 T=1024 STEPS=50 TAG="A100" PREFIX=a100 OUT=/workspace/a100_ladder.tgz bash 01_perf/run_ladder.sh
 set -euo pipefail
 [ -f mlsys/gpt.py ] || { echo "run me from mlsys-month/"; exit 1; }
 
@@ -35,4 +35,4 @@ echo "== 4. fast tests (no HF download)"
 pytest -q tests/test_perf.py tests/test_gpt_init.py tests/test_attn_sdpa.py tests/test_train.py
 
 git log --oneline -1
-echo "== setup OK. Next: B=16 T=1024 STEPS=50 TAG=\"A100 day6\" PREFIX=a100 bash 01_perf/run_ladder.sh"
+echo "== setup OK. Next: B=16 T=1024 STEPS=50 TAG=\"A100\" PREFIX=a100 OUT=/workspace/a100_ladder.tgz bash 01_perf/run_ladder.sh"

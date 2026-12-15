@@ -1,9 +1,7 @@
 """
-Perf utilities for Week 1 (and later weeks): honest timing, FLOPs/token, MFU, peak memory.
+Perf utilities: honest timing, FLOPs/token, MFU, peak memory.
 
 Everything a benchmark row needs lives here so 01_perf/bench.py stays a thin loop.
-Learning targets are the TODOs (flops_per_token, mfu, StepTimer, MemTracker). The plumbing
-at the bottom (device/git info, CSV append) is given: it isn't the point of the week.
 
 Shape/symbol legend: L n_layer, C n_embd, V vocab_size, T sequence length, N param count.
 """
@@ -29,9 +27,7 @@ PEAK_FLOPS = {
     "NVIDIA A100 80GB PCIe": 312e12,
     "NVIDIA H100 80GB HBM3": 989e12,   # H100 SXM, bf16 dense (not the 2x "with sparsity" number)
     "NVIDIA H100 PCIe": 756e12,
-    # TODO (Day 1): your Mac's GPU fp32 peak. Look up your chip once (e.g. Apple's spec page or
-    # a reputable benchmark site) and fill it in. Key must match device_name() on your Mac.
-    "mps": 4.3e12,
+    "mps": 4.3e12,                     # MacBook Air M4, 10-core GPU, fp32
 }
 
 
@@ -67,13 +63,12 @@ class StepTimer:
         self._t0: float | None = None
 
     def start(self) -> None:
-        # TODO: sync first (so the previous step's queued work doesn't leak into this one),
-        #       then record time.perf_counter()  (not time.time(): perf_counter is monotonic + high-res)
+        # Sync first so the previous step's queued work doesn't leak into this one.
+        # perf_counter, not time.time(): monotonic and high resolution.
         sync(self.device)
         self._t0 = time.perf_counter()
 
     def stop(self) -> float:
-        # TODO: sync, compute elapsed ms since start(), append to self.times_ms, return it
         assert self._t0 is not None, "Call start() before stop()"
         sync(self.device)
         end = time.perf_counter()
@@ -82,7 +77,6 @@ class StepTimer:
         return ms
 
     def median_ms(self, skip: int = 0) -> float:
-        # TODO: median of self.times_ms[skip:] (assert there's at least one sample left)
         samples = self.times_ms[skip:]
         assert len(samples) > 0, "No samples available"
         return statistics.median(samples)
@@ -94,21 +88,19 @@ def flops_per_token(n_layer: int, n_embd: int, vocab_size: int, T: int) -> float
     """
     Training FLOPs per token (forward + backward) for our GPT, counting MATMULS only.
 
-    Build it up (do it on paper first, closed book, in 01_perf/notes.md §1):
+    Derivation (01_perf/notes.md §1):
       - per layer, forward, weight matmuls: c_attn, attn.c_proj, mlp.c_fc, mlp.c_proj
         (a (1, in) @ (in, out) matmul costs 2*in*out FLOPs per token)
       - per layer, forward, attention: q @ k^T and att @ v. Per token, each query attends to T keys
         (our hand-written attention computes the full T x T, mask or not: count it all)
       - lm_head forward
-      - embedding lookups (wte, wpe): how many FLOPs is a gather?
+      - embedding lookups (wte, wpe) are gathers: 0 matmul FLOPs
       - backward ≈ 2x forward (grad wrt inputs + grad wrt weights) -> total = 3x forward
-    Then compare with the "6N" rule of thumb: which params does 6N count that cost no matmul,
-    and what does it miss entirely?
+    Result: L·(72C² + 12TC) + 6CV. Unlike the "6N" rule of thumb, it counts the attention term
+    (12·L·T·C) and doesn't count the embedding parameters, which cost no matmul.
 
     Returns a float (FLOPs per token). Checked against torch's FlopCounterMode in tests/test_perf.py.
     """
-    # TODO
-    # FLOPs/token = L·(72C² + 12TC) + 6CV
     flops = (n_layer * (72*n_embd*n_embd + 12*T*n_embd)) + (6*n_embd*vocab_size)
     return flops
 
@@ -117,7 +109,6 @@ def mfu(tokens_per_sec: float, flops_per_tok: float, peak_flops: float | None) -
     Model FLOPs Utilization = achieved model FLOP/s / hardware peak FLOP/s, in [0, 1].
     Return None if peak_flops is None (unknown device), so the CSV gets an empty cell, not a crash.
     """
-    # TODO (one line + the None case)
     return ((tokens_per_sec * flops_per_tok) / peak_flops) if peak_flops is not None else None
 
 
@@ -128,11 +119,9 @@ class MemTracker:
     Peak memory during the timed steps, in bytes.
 
     CUDA: exact. reset_peak_memory_stats() at start(), max_memory_allocated() at peak().
-    MPS:  there is NO peak counter. Call sample() at the point of highest memory (right after
-          forward, before backward frees activations... is that really the peak? think about
-          when activations, grads and Adam states all coexist) and keep the max of
-          torch.mps.driver_allocated_memory(). Treat it as approximate (driver memory includes
-          the allocator's cache, so it overestimates what tensors actually use).
+    MPS:  there is no peak counter. sample() is called right after forward (activations are all
+          alive) and keeps the max of torch.mps.driver_allocated_memory(). Approximate: driver
+          memory includes the allocator's cache, so it overestimates what tensors actually use.
     CPU:  return None (not worth it).
     """
 
@@ -141,20 +130,17 @@ class MemTracker:
         self._mps_peak = 0
 
     def start(self) -> None:
-        # TODO: CUDA -> torch.cuda.reset_peak_memory_stats(); MPS -> reset self._mps_peak
         if self.device.startswith("cuda"):
             torch.cuda.reset_peak_memory_stats()
         elif self.device == "mps":
             self._mps_peak = 0
 
     def sample(self) -> None:
-        # TODO: MPS only: self._mps_peak = max(self._mps_peak, torch.mps.driver_allocated_memory())
-        #       (no-op on CUDA/CPU)
+        # MPS only; a no-op on CUDA (exact counter) and CPU.
         if self.device == "mps":
             self._mps_peak = max(self._mps_peak, torch.mps.driver_allocated_memory())
 
     def peak(self) -> int | None:
-        # TODO: CUDA -> torch.cuda.max_memory_allocated(); MPS -> self._mps_peak; else None
         if self.device.startswith("cuda"):
             return torch.cuda.max_memory_allocated()
         elif self.device == "mps":
@@ -162,7 +148,7 @@ class MemTracker:
         return None
 
 
-# ----------------------------------------------------------------------------- plumbing (given)
+# ----------------------------------------------------------------------------- plumbing
 
 def pick_device(requested: str | None = None) -> str:
     if requested:
@@ -185,7 +171,7 @@ def peak_flops_for(device: str) -> float | None:
     name = device_name(device)
     if name in PEAK_FLOPS:
         return PEAK_FLOPS[name]
-    # Day 6: cloud GPUs come with many name variants (A100-PCIE-40GB, H100 NVL, ...), so fall back on the family.
+    # Cloud GPUs come with many name variants (A100-PCIE-40GB, H100 NVL, ...), so fall back on the family.
     if "A100" in name:
         return 312e12
     if "H100" in name:
@@ -229,7 +215,7 @@ def append_csv(path: str, row: dict) -> None:
 
 
 if __name__ == "__main__":
-    # ✅ quick check (no model): python -m mlsys.perf
+    # quick check (no model): python -m mlsys.perf
     dev = pick_device()
     print(run_info(dev))
     t = StepTimer(dev)
@@ -237,7 +223,7 @@ if __name__ == "__main__":
         t.start(); time.sleep(0.01); t.stop()
     assert 9 < t.median_ms() < 30, t.times_ms
     f = flops_per_token(12, 768, 50257, 1024)
-    print(f"124M @ T=1024: {f/1e6:.1f} MFLOPs/token  (compare with your notes.md §1 number)")
+    print(f"124M @ T=1024: {f/1e6:.1f} MFLOPs/token")
     print("MFU of 100k tok/s on an A100:", mfu(100_000, f, 312e12))
     assert mfu(1.0, 1.0, None) is None
     print("perf OK")

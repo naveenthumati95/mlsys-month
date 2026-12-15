@@ -1,7 +1,6 @@
 """
-Day 5: the training-step plumbing in mlsys/train.py. CPU only, tiny model, runs in seconds (Mac is fine).
-Run:  pytest -q -s tests/test_train.py
-The first and last tests check YOUR two lines (the decay split and the loss division).
+The training step in mlsys/train.py: decay groups, LR schedule, gradient accumulation.
+CPU only, tiny model, runs in seconds.   Run:  pytest -q -s tests/test_train.py
 """
 import math
 
@@ -65,14 +64,14 @@ def _grads(B, accum, tokens, T=32):
 
 
 def test_grad_accum_matches_big_batch():
-    """✅ Measure check 2 on CPU: 4 micro-batches of B=1 == one batch of B=4 (same data, same init)."""
+    """4 micro-batches of B=1 give the same gradient as one batch of B=4 (same data, same init)."""
     tokens = torch.randint(0, TINY.vocab_size, (4 * 32 + 1,), generator=torch.Generator().manual_seed(1))
     loss_big, g_big, n_big = _grads(B=4, accum=1, tokens=tokens)
     loss_acc, g_acc, n_acc = _grads(B=1, accum=4, tokens=tokens)
     ratio = n_acc / n_big
     print(f"\n[grad accum] grad norm B=4 x1: {n_big:.6f} | B=1 x4: {n_acc:.6f} | ratio {ratio:.6f} "
           f"| loss {loss_big:.6f} vs {loss_acc:.6f}")
-    assert abs(ratio - 4) > 0.01, "ratio is 4: the loss is not divided by grad_accum (see the TODO in forward_backward)"
+    assert abs(ratio - 4) > 0.01, "ratio is 4: the loss is not divided by grad_accum (see forward_backward)"
     assert abs(ratio - 1) < 1e-5, f"grad norms differ by {ratio:.6f}x, expected 1"
     assert math.isclose(loss_acc, loss_big, rel_tol=1e-5), "the returned loss should be the mean over micro-batches"
     for a, b in zip(g_acc, g_big):

@@ -1,9 +1,9 @@
 """
-Week 1 Day 1: perf utils. Fast, CPU only, no download.
+Perf utils. Fast, CPU only, no download.
 Run:  pytest -q -s tests/test_perf.py
 
-The FLOPs test is the verification for checkpoint 1: your hand-derived flops_per_token must agree
-with what PyTorch itself counts on a real forward+backward.
+The FLOPs test checks the hand-derived flops_per_token against what PyTorch itself counts on a
+real forward+backward.
 """
 import math
 import time
@@ -40,7 +40,7 @@ def test_flops_per_token_matches_flop_counter():
     measured = measured_flops_per_token(CFG, B, T)
     mine = flops_per_token(CFG.n_layer, CFG.n_embd, CFG.vocab_size, T)
     rel = abs(mine - measured) / measured
-    print(f"\n  measured {measured/1e6:.2f} MFLOP/tok | yours {mine/1e6:.2f} | rel err {rel:.2%}")
+    print(f"\n  measured {measured/1e6:.2f} MFLOP/tok | formula {mine/1e6:.2f} | rel err {rel:.2%}")
     assert rel < 0.03, "off by >3%: check the attention term, the lm_head, and the x3 for backward"
 
 
@@ -52,7 +52,7 @@ def test_attention_term_scales_with_T():
 
 
 def test_124M_sanity():
-    """6N is the floor-ish rule of thumb; your number at T=1024 should be within ~25% above it."""
+    """6N is the floor-ish rule of thumb; the formula at T=1024 should be within ~25% above it."""
     n = 124_439_808
     f = flops_per_token(12, 768, 50257, 1024)
     print(f"\n  124M @ T=1024: {f/1e6:.1f} MFLOP/tok vs 6N = {6*n/1e6:.1f}")

@@ -1,12 +1,8 @@
 """
-Week 1 Day 4 exercise: online softmax (the heart of FlashAttention), in plain PyTorch.
+Online softmax (the heart of FlashAttention), in plain PyTorch.
 Run:  python 01_perf/online_softmax.py
 
-*** Written by Claude on Dec 14 at Mate's request: NOT a closed-book attempt. ***
-Redo it yourself later: delete the body of `online_attention`, keep the setup, and rewrite it from the
-derivation in notes.md (Day 4, check 1).
-
-Task: compute  softmax(q @ k.T / sqrt(d)) @ v  for one query block without ever building the full
+Computes  softmax(q @ k.T / sqrt(d)) @ v  for one query block without ever building the full
 (256, 1024) score matrix. Walk over k, v in blocks of 128 rows and keep only, per query row:
     m  (256, 1)   the largest score seen so far
     l  (256, 1)   sum over seen keys of exp(score - m)
@@ -40,7 +36,7 @@ if __name__ == "__main__":
     out = online_attention(q, k, v)
     print("max abs diff:", (out - ref).abs().max().item())
     assert torch.allclose(out, ref, atol=1e-5)
-    # ✅ extra checks: block size must not matter, and huge scores must not overflow (that's what m is for)
+    # block size must not matter, and huge scores must not overflow (that's what m is for)
     for b in (1, 37, 1024):
         assert torch.allclose(online_attention(q, k, v, b), ref, atol=1e-5), b
     big = q * 100

@@ -1,5 +1,5 @@
 """
-Week 1 Day 4: the SDPA attention path (rung R4) must compute the same function as the hand-written one.
+The SDPA attention path (rung R4) must compute the same function as the hand-written one.
 Fast, CPU, fp32, no download.   Run:  pytest -q -s tests/test_attn_sdpa.py
 
 Same weights in both models (load_state_dict), only GPTConfig.attn_impl differs. If this passes, any

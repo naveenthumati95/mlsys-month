@@ -1,10 +1,10 @@
 """
-Week 1 Day 4: does padding the vocab make the lm_head matmul faster, and WHY?
+Does padding the vocab make the lm_head matmul faster, and why?
 Times the lm_head forward + backward, (B*T, C) @ (C, V), for several V on the GPU, in fp16.
 
 Run (T4, Colab):  python 01_perf/lmhead_bench.py            -> appends to 01_perf/results/lmhead.csv
 
-V values are chosen to separate two hypotheses (see notes.md, Day 4 check 5):
+V values are chosen to separate two hypotheses (see notes.md, "FlashAttention and vocab padding", question 5):
   50257 = odd                      -> rows not 16-byte aligned in fp16
   50260 = 4 * 12565                -> 8-byte aligned only
   50264 = 8 * 6283                 -> 16-byte aligned (8 fp16), but not a multiple of 64/128

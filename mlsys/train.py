@@ -1,12 +1,8 @@
 """
-Training-step plumbing (Week 1, Day 5): the optimizer, the LR schedule, and one forward/backward
-over k micro-batches (gradient accumulation). bench.py uses all three for every rung, so the ladder
-times a real GPT-2 training step (decay groups + clipping + schedule), not a toy one.
-
-Written by Claude. Your two lines (the concepts) are marked "TODO (Day 5, you)":
-  1. configure_optimizers: the decay / no-decay split rule (decide by p.dim()).
-  2. forward_backward:     the division of the loss by the number of accumulation steps.
-✅ check: pytest -q -s tests/test_train.py     (fails until both lines are right)
+Training step: the optimizer, the LR schedule, and one forward/backward over k micro-batches
+(gradient accumulation). bench.py uses all three for every rung, so the ladder times a real GPT-2
+training step (decay groups + clipping + schedule), not a toy one.
+Tests: pytest -q -s tests/test_train.py
 """
 import math
 
@@ -26,19 +22,17 @@ def configure_optimizers(model: torch.nn.Module, weight_decay: float, lr: float,
 
     fused=False -> PyTorch's default, the "foreach" implementation on CUDA (several passes over memory).
     fused=True  -> one kernel per group of tensors that does the whole update in one pass (rung R6).
-    The math is identical; only the memory traffic differs (see notes, Day 5 predictions).
+    The math is identical; only the memory traffic differs (see 01_perf/notes.md, "R6 fused AdamW on the T4").
     """
     # named_parameters() lists the tied wte / lm_head tensor ONCE, so nothing is updated twice.
     param_dict = {n: p for n, p in model.named_parameters() if p.requires_grad}
 
-    # TODO (Day 5, you): the split rule, two lines. Decide by p.dim():
-    #   which tensors are matrices (matmul and embedding weights) and which are vectors
-    #   (biases, LayerNorm weight and bias)? Matrices get decay, vectors don't.
-    decay_params = [p for n,p in param_dict.items() if p.dim() >= 2]     # <- replace with a list comprehension over param_dict
-    nodecay_params = [p for n,p in param_dict.items() if p.dim() < 2]   # <- replace with a list comprehension over param_dict
+    # Matrices (matmul and embedding weights) get decay; vectors (biases, LayerNorm weight and bias) don't.
+    decay_params = [p for n, p in param_dict.items() if p.dim() >= 2]
+    nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2]
 
     assert len(decay_params) + len(nodecay_params) == len(param_dict), \
-        "every parameter must be in exactly one group (did you write the two lines above?)"
+        "every parameter must be in exactly one group"
     if verbose:
         n_d, n_nd = sum(p.numel() for p in decay_params), sum(p.numel() for p in nodecay_params)
         print(f"[optim] decay: {len(decay_params)} tensors, {n_d:,} params | "
@@ -81,10 +75,8 @@ def forward_backward(model, loader, grad_accum: int, device: str, amp_dtype=None
         with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype, enabled=amp_dtype is not None):
             with torch.profiler.record_function("forward"):
                 _, loss = model(x, y)
-        # TODO (Day 5, you): one line here. cross_entropy returns the MEAN over this micro-batch's
-        #   tokens, but backward() ADDS gradients across calls. What must you do to `loss` so that
-        #   the summed gradient equals the gradient of the mean over all grad_accum micro-batches?
-        #   (understanding check 4; tests/test_train.py fails by a factor of grad_accum without it)
+        # cross_entropy is the MEAN over this micro-batch, but backward() ADDS gradients across calls,
+        # so divide by grad_accum: the summed gradient is then the gradient of the mean over all of them.
         loss = loss / grad_accum
         loss_accum += loss.detach()
         with torch.profiler.record_function("backward"):

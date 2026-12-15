@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # The whole Week 1 ladder in one go: R0..R6 rows, a drift check, two traces, one tarball to copy off.
-# Day 5 dress rehearsal on the T4, Day 6 for real on the A100. Run from mlsys-month/.
+# Run from mlsys-month/ (T4 on Colab, A100 on a rented pod).
 #
-#   T4:    B=4  T=1024 STEPS=20 TAG="T4 day5 rehearsal" PREFIX=t4   bash 01_perf/run_ladder.sh
-#   A100:  B=16 T=1024 STEPS=50 TAG="A100 day6"         PREFIX=a100 bash 01_perf/run_ladder.sh
+#   T4:    B=4  T=1024 STEPS=20 TAG="T4" PREFIX=t4     bash 01_perf/run_ladder.sh
+#   A100:  B=16 T=1024 STEPS=50 TAG="A100" PREFIX=a100 OUT=/workspace/a100_ladder.tgz bash 01_perf/run_ladder.sh
 #
 # A rung that crashes (e.g. OOM) is logged as FAILED and the script carries on, so paid time is never
 # wasted on one bad rung. Every run's full output goes to 01_perf/traces/logs_<PREFIX>/ (gitignored).

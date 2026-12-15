@@ -1,8 +1,8 @@
 """
-GPT-2 (124M) in one file. Day 2 of the Bridge.
+GPT-2 (124M) in one file.
 
-Defaults reproduce GPT-2 exactly (hand-written attention, vocab 50257) so the HF parity test never changes.
-Week 1 ladder switches live in GPTConfig: attn_impl="sdpa" (rung R4) and vocab_size=50304 (rung R5).
+Defaults reproduce GPT-2 exactly (hand-written attention, vocab 50257), so the HF parity test holds.
+Speedup-ladder switches live in GPTConfig: attn_impl="sdpa" (rung R4) and vocab_size=50304 (rung R5).
 Precision, torch.compile and the optimizer are applied by the harness (01_perf/bench.py), not here.
 
 Module names deliberately match HuggingFace's GPT2LMHeadModel state_dict keys
@@ -24,7 +24,7 @@ class GPTConfig:
     n_layer: int = 12
     n_head: int = 12
     n_embd: int = 768
-    attn_impl: str = "manual"  # "manual" = hand-written attention (Bridge); "sdpa" = F.scaled_dot_product_attention (R4)
+    attn_impl: str = "manual"  # "manual" = hand-written attention; "sdpa" = F.scaled_dot_product_attention (R4)
 
 
 class CausalSelfAttention(nn.Module):
@@ -33,26 +33,20 @@ class CausalSelfAttention(nn.Module):
     def __init__(self, config: GPTConfig):
         super().__init__()
         assert config.n_embd % config.n_head == 0
-        # TODO: self.c_attn = Linear(C -> 3C)   (q, k, v for ALL heads in one matmul, with bias)
-        self.c_attn = nn.Linear(config.n_embd, 3*config.n_embd)
-        # TODO: self.c_proj = Linear(C -> C)    (output projection, with bias)
-        self.c_proj = nn.Linear(config.n_embd, config.n_embd)
-        # TODO (Day 3): mark c_proj for residual-scaled init, e.g. self.c_proj.SCALE_INIT = 1
-        self.c_proj.SCALE_INIT = 1
-        # TODO: store n_head and n_embd
+        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd)  # q, k, v for all heads in one matmul
+        self.c_proj = nn.Linear(config.n_embd, config.n_embd)      # output projection
+        self.c_proj.SCALE_INIT = 1                                 # residual-scaled init (see _init_weights)
         self.n_head = config.n_head
         self.n_embd = config.n_embd
         assert config.attn_impl in ("manual", "sdpa"), config.attn_impl
         self.attn_impl = config.attn_impl
-        # TODO: causal mask buffer of shape (1, 1, block_size, block_size) so it broadcasts over (B, nh, T, T).
-        #       Name it e.g. 'causal_mask' (NOT 'bias') and pass persistent=False so it never
-        #       appears in state_dict() -> your keys line up with HF's parameter keys.
+        # Causal mask, (block_size, block_size), broadcast over (B, nh, T, T). persistent=False keeps it
+        # out of state_dict(), so the keys line up with HF's parameter keys.
         self.register_buffer('causal_mask', torch.tril(torch.ones(config.block_size, config.block_size)), persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         x: (B, T, C) -> (B, T, C)
-        Steps (write the shape on every line):
           1. qkv = c_attn(x)                               -> (B, T, 3C)
           2. split into q, k, v along the last dim          -> each (B, T, C)
           3. each: view to (B, T, nh, hs), transpose(1, 2)  -> (B, nh, T, hs)
@@ -96,14 +90,11 @@ class CausalSelfAttention(nn.Module):
 class MLP(nn.Module):
     def __init__(self, config: GPTConfig):
         super().__init__()
-        # TODO: self.c_fc = Linear(C -> 4C), self.gelu = GELU with approximate='tanh' (HF "gelu_new"),
-        #       self.c_proj = Linear(4C -> C). All with bias.
         C = config.n_embd
-        self.c_fc = nn.Linear(C,4*C)
-        self.gelu = nn.GELU(approximate='tanh')
-        self.c_proj = nn.Linear(4*C,C)
-        # TODO (Day 3): mark c_proj for residual-scaled init (same marker as in attention)
-        self.c_proj.SCALE_INIT = 1
+        self.c_fc = nn.Linear(C, 4 * C)
+        self.gelu = nn.GELU(approximate='tanh')  # HF "gelu_new"
+        self.c_proj = nn.Linear(4 * C, C)
+        self.c_proj.SCALE_INIT = 1               # residual-scaled init
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """(B, T, C) -> (B, T, 4C) -> GELU -> (B, T, C)"""
@@ -117,7 +108,6 @@ class Block(nn.Module):
 
     def __init__(self, config: GPTConfig):
         super().__init__()
-        # TODO: ln_1, attn, ln_2, mlp
         self.ln_1 = nn.LayerNorm(config.n_embd)
         self.attn = CausalSelfAttention(config)
         self.ln_2 = nn.LayerNorm(config.n_embd)
@@ -133,30 +123,17 @@ class GPT(nn.Module):
     def __init__(self, config: GPTConfig):
         super().__init__()
         self.config = config
-        # TODO: self.transformer = nn.ModuleDict(dict(
-        #           wte  = token embedding (V, C),
-        #           wpe  = position embedding (block_size, C),
-        #           h    = nn.ModuleList of n_layer Blocks,
-        #           ln_f = final LayerNorm,
-        #       ))
-        # TODO: self.lm_head = Linear(C -> V, bias=False)
-        # (Weight tying + custom init: see Day 3 TODOs below.)
         C = config.n_embd
         V = config.vocab_size
         T = config.block_size
         self.transformer = nn.ModuleDict(dict(
-            wte = nn.Embedding(V,C),
-            wpe = nn.Embedding(T,C),
+            wte = nn.Embedding(V, C),                                       # token embedding
+            wpe = nn.Embedding(T, C),                                       # position embedding
             h = nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
-            ln_f = nn.LayerNorm(C)
+            ln_f = nn.LayerNorm(C),
         ))
-        self.lm_head = nn.Linear(C,V,bias=False)
-
-        # ---- Day 3 ----
-        # TODO: weight tying. Make wte and lm_head share ONE tensor (a single assignment).
-        #       Q: which side do you assign to, and does the direction matter?
-        self.transformer.wte.weight = self.lm_head.weight
-        # TODO: self.apply(self._init_weights)
+        self.lm_head = nn.Linear(C, V, bias=False)
+        self.transformer.wte.weight = self.lm_head.weight  # weight tying: one (V, C) tensor
         self.apply(self._init_weights)
 
     def _init_weights(self, module: nn.Module) -> None:
@@ -165,9 +142,10 @@ class GPT(nn.Module):
           - nn.Linear:    weight ~ N(0, 0.02); if the module has the SCALE_INIT marker,
                           std *= (2 * n_layer) ** -0.5.  bias -> zeros.
           - nn.Embedding: weight ~ N(0, 0.02)
-          - LayerNorm:    leave PyTorch defaults (weight 1, bias 0)
-        Q: why 2 * n_layer? (count how many times each block adds into the residual stream)
-        Note: with tying, lm_head and wte are the same tensor, so it gets initialized twice. Fine.
+          - LayerNorm:    PyTorch defaults (weight 1, bias 0)
+        2 * n_layer because every block adds into the residual stream twice (attention and MLP),
+        so the scaling keeps the residual stream's variance from growing with depth.
+        With tying, lm_head and wte are the same tensor, so it gets initialized twice. Fine.
         """
         if isinstance(module, nn.Linear):
             std = 0.02
@@ -184,30 +162,27 @@ class GPT(nn.Module):
         idx: (B, T) token ids, assert T <= block_size
         targets: (B, T) or None
         Returns (logits (B, T, V), loss scalar or None).
-        Positions: torch.arange(T, device=idx.device). Don't forget ln_f before lm_head.
         """
         B, T = idx.shape
-        assert(T<=self.config.block_size)
+        assert T <= self.config.block_size
         tok_emb = self.transformer['wte'](idx)
-        pos_emb = self.transformer['wpe'](torch.arange(T,device=idx.device))
+        pos_emb = self.transformer['wpe'](torch.arange(T, device=idx.device))
         x = pos_emb + tok_emb
-        for l in self.transformer['h']:
-            x = l(x)
+        for block in self.transformer['h']:
+            x = block(x)
         x = self.transformer['ln_f'](x)
         logits = self.lm_head(x)
         if targets is None:
             loss = None
         else:
             B, T, V = logits.shape
-            loss = F.cross_entropy(logits.view(B*T,V), targets.view(B*T))
+            loss = F.cross_entropy(logits.view(B * T, V), targets.view(B * T))
         return logits, loss
 
     @classmethod
     def from_pretrained(cls, model_type: str = "gpt2") -> "GPT":
         """
-        Build a GPT with HF's config and copy in HF's pretrained weights.
-
-        Steps:
+        Build a GPT with HF's config and copy in HF's pretrained weights:
           1. config from the table below -> model = cls(GPTConfig(**cfg))
           2. sd = model.state_dict(); keys = list(sd.keys())
           3. hf = GPT2LMHeadModel.from_pretrained(model_type); sd_hf = hf.state_dict()
@@ -231,7 +206,6 @@ class GPT(nn.Module):
         # HF stores these as Conv1D with weight (in, out); nn.Linear wants (out, in).
         transposed = ("attn.c_attn.weight", "attn.c_proj.weight", "mlp.c_fc.weight", "mlp.c_proj.weight")
 
-        # TODO: steps 1-6
         model = cls(GPTConfig(**cfg))
         sd = model.state_dict()
         keys = list(sd.keys())
@@ -254,7 +228,7 @@ class GPT(nn.Module):
 
 
 if __name__ == "__main__":
-    # ✅ smoke test (no download): python -m mlsys.gpt
+    # smoke test (no download): python -m mlsys.gpt
     cfg = GPTConfig(block_size=64, vocab_size=100, n_layer=2, n_head=4, n_embd=32)
     m = GPT(cfg)
     idx = torch.randint(0, cfg.vocab_size, (2, 8))

@@ -1,4 +1,4 @@
-# 01 · Where the time goes (Dec 8–13)
+# 01 · Where the time goes (Dec 8–15)
 
 **Goal:** explain any training step as compute-, memory- or overhead-bound; FLOPs, MFU, profiler traces; know *why* each nanoGPT speedup works.
 
@@ -13,7 +13,7 @@ Rungs are cumulative: R0 fp32 eager → R1 TF32 → R2 autocast (bf16, or fp16+G
 
 ## Results
 
-### MPS batch sweep (open question), T=256, rung 0
+### MPS batch sweep, T=256, rung 0
 | B | ms/step (up / down) | tok/s | peak mem (approx) | MFU |
 |---|---|---|---|---|
 | 1 | 199.5 / 200.5 | 1,283 / 1,277 | ~3.5 GB | 23% |
@@ -22,7 +22,7 @@ Rungs are cumulative: R0 fp32 eager → R1 TF32 → R2 autocast (bf16, or fp16+G
 | 8 | 881.9 / 846.5 | 2,322 / 2,419 | ~6.6 GB | 42% |
 Fit: `t ≈ a + b·B` with **a ≈ 105 ms** (fixed per step: optimizer + weight traffic + launch overhead), **b ≈ 95 ms per sequence** (≈ 2.1 TFLOP/s ≈ 48% of 4.3 TF). Ceiling ≈ T/b ≈ 2,700 tok/s. The Bridge's 812 tok/s at B=4 is off this line (see notes §4). MacBook Air M4 10-core GPU, torch 2.15, commit faf0718 + uncommitted Week 1 files.
 
-### Ladder: T4 (B=4, T=1024), Day 5 dress rehearsal (Dec 14): the reference T4 ladder
+### Ladder: T4 (B=4, T=1024), Dec 14: the reference T4 ladder
 All rungs in **one session on one machine**, run by `run_ladder.sh` with no manual steps. Every rung uses the Day 5 training step (AdamW with decay groups, warmup + cosine LR, clipping at 1.0), so only the rung's own change differs between rows. The R5 drift check at the end came out within 1.5% of the first R5, so this session was stable and the ratios can be trusted.
 
 | Rung | change | ms/step | tok/s | peak mem | MFU (vs 65 TF) | speedup vs R0 | gain over previous rung | final loss |
@@ -85,7 +85,7 @@ One session, run by `run_ladder.sh` (R5 drift check 88.9 vs 88.7 ms: stable). Co
 | R5 again | drift check (after R6) | 88.9 | 184,200 | 12.37 GB | 50.5% | — | — | 5.953 |
 
 ### Week 1 synthesis: T4 vs A100, predicted vs measured
-Gains are "this rung's ms ÷ previous rung's ms" in each GPU's single-session ladder (T4: Day 5 rehearsal, B=4; A100: Day 6, B=16). A100 predictions are from notes, Day 6 predictions (written before renting).
+Gains are "this rung's ms ÷ previous rung's ms" in each GPU's single-session ladder (T4: Dec 14, B=4; A100: Dec 15, B=16). A100 predictions are from notes (A100 section), written before the run.
 
 | Rung | regime it attacks | T4 gain | A100 gain | A100 predicted ms | A100 measured ms | Karpathy (video) |
 |---|---|---|---|---|---|---|
@@ -100,13 +100,13 @@ Gains are "this rung's ms ÷ previous rung's ms" in each GPU's single-session la
 
 How to read it:
 - **The two GPUs get their speed from different rungs.** On the T4, precision is everything (fp16 tensor cores are 8× its fp32 cores), and the memory rungs add 1.9× on top. On the A100, TF32 already gets the matmuls onto tensor cores, so bf16 adds little by itself, and the big wins are the memory rungs: compile 2.33× and flash 1.37×. That's because once matmuls run at 300 TFLOP/s, the memory-bound work is most of the step.
-- **Gaps over 20% (paragraphs in notes, Day 6):** R2 was 25% slower than predicted because cuBLAS ran the odd-sized lm_head on a slow fallback kernel (48.6 ms) and autocast's fp32 softmax and cast copies moved more bytes than the T4 suggested. R4 to R6 were about 25% faster because compile removed those same costs (non-matmul time 168 → 43 ms) and padded the lm_head inside the graph. The R5 and R6 *differences* were predicted within 1 ms.
+- **Gaps over 20% (details in notes, A100 section):** R2 was 25% slower than predicted because cuBLAS ran the odd-sized lm_head on a slow fallback kernel (48.6 ms) and autocast's fp32 softmax and cast copies moved more bytes than the T4 suggested. R4 to R6 were about 25% faster because compile removed those same costs (non-matmul time 168 → 43 ms) and padded the lm_head inside the graph. The R5 and R6 *differences* were predicted within 1 ms.
 - **The peak-memory drops are exact counts:** −9.67 GB at R4 is 24 bf16 attention matrices (403 MB each), and −1.62 GB at R5 is one padded copy of the logits.
 - The final ladder lands within 6% of Karpathy's numbers on every rung, on a newer torch.
 
 
 ## Traces
-- `traces/` (gitignored). Day 3 traces are in `~/Downloads/day3 (1)/` (`t4_r2_eager.json`, `t4_r3_compiled.json`).
+- `traces/` (gitignored) holds the Chrome traces and run logs. Open a trace in https://ui.perfetto.dev.
 
 | T4, B=4, T=1024 | kernels/step | GEMM % of GPU time | GEMM ms/step | non-GEMM ms/step | GPU idle % |
 |---|---|---|---|---|---|
@@ -115,14 +115,14 @@ How to read it:
 
 Compile leaves the GEMMs alone and halves everything else through fusion. The GPU is never idle, so this is about bytes, not launch overhead (details in notes §3a).
 
-**Day 5 rehearsal traces** (`t4_r2_eager.json`, `t4_r3_compiled.json`, same session as the reference ladder, with clipping on). Per training step:
+**Dec 14 T4 traces** (`t4_r2_eager.json`, `t4_r3_compiled.json`, same session as the reference ladder, with clipping on). Per training step:
 
 | T4, B=4, T=1024 | kernels/step | GPU kernel time | GEMM ms (% of kernel time) | non-GEMM ms | optimizer region (unscale + clip + AdamW) | GPU idle % |
 |---|---|---|---|---|---|---|
 | R2 eager | 967 | 464 ms | 176 (37.9%) | 288 | 51.9 ms, 32 kernels | 5.1% |
 | R3 compiled | 744 | 329 ms | 178 (54.2%) | 151 | 51.7 ms, 32 kernels | 2.4% |
 
-The Day 3 story holds on a different machine: compile leaves the GEMMs alone (176 vs 178 ms) and roughly halves the rest (288 → 151 ms). The optimizer is identical in both traces, because compile doesn't touch `optimizer.step()`: 52 ms is about 12 full passes over all the parameters, which is what R6's fused AdamW removes (notes, Day 5 predictions).
+The Day 3 story holds on a different machine: compile leaves the GEMMs alone (176 vs 178 ms) and roughly halves the rest (288 → 151 ms). The optimizer is identical in both traces, because compile doesn't touch `optimizer.step()`: 52 ms is about 12 full passes over all the parameters, which is what R6's fused AdamW removes (notes, R6 fused AdamW section).
 
 **A100 traces** (`a100_r2_eager.json`, `a100_r3_compiled.json`, B=16, T=1024). Per training step:
 
@@ -135,23 +135,23 @@ On the A100, compile also speeds up the GEMMs (106 → 73 ms), unlike on the T4,
 
 ## Day log
 - **Day 6 (Dec 15, RunPod A100 SXM4 80 GB, $0.42):** predictions written before renting (notes); `setup_cloud.sh` + `run_ladder.sh` ran hands-off. **R6 = 85.0 ms, 192,842 tok/s, MFU 52.8%, 11.8× over R0**, within 6% of Karpathy on every rung. Biggest misses: R2 +25% (odd-vocab lm_head on a fallback kernel, fp32 softmax and cast copies), R4 −24% (compile and flash removed more traffic than predicted). Final T4 vs A100 table above.
-- **Day 5 (Dec 14, Colab T4):** `mlsys/train.py` (configure_optimizers with the decay split, warmup + cosine LR, `forward_backward` with gradient accumulation; Mate wrote the split rule and the loss division), `tests/test_train.py`, `run_ladder.sh`, `setup_cloud.sh`. **The dress rehearsal ran R0–R6, the drift check and both traces hands-off in under 10 minutes: R6 fused AdamW = 243 ms, 4.94× over R0, saving 23.6 ms per step against the ~27 ms predicted.** The optimizer region in the traces is 52 ms in 32 foreach kernels, about 100 bytes moved per parameter.
-- **Day 4 (Dec 12–14):** FlashAttention §1–3.1 + Theorem 2 read; online softmax and tile/wave quantization worked through in the notes. `GPTConfig.attn_impl` ("manual" default, "sdpa" for R4), `tests/test_attn_sdpa.py` (same weights → logits and grads match), `01_perf/online_softmax.py` (exact blockwise softmax, matches to ~2e-7), `lmhead_bench.py`, `sdpa_backend_check.py`. Predictions + checks 1–6 + checkpoint 3b in notes (written by Claude, not closed book). **T4 results (Dec 14): R4 SDPA = 282 ms and 4.54 GB peak (−2.42 GB, exactly 24 fp16 T×T tensors), R5 vocab 50304 = 266 ms (5.5% faster, 4.30× over R0).** lm_head micro-bench: 80.2 ms at 50257 vs 51.9 ms at 50304 (1.55×), with 50264 within 4% of 50304, so alignment is what matters. SDPA backend check (D4-d): flash fails on sm 7.5 (it needs sm80 or newer), and the default call runs `fmha_cutlassF_f16_aligned_64x64_rf_sm75`, which is the memory-efficient CUTLASS kernel with 64×64 tiles.
+- **Day 5 (Dec 14, Colab T4):** `mlsys/train.py` (configure_optimizers with the decay split, warmup + cosine LR, `forward_backward` with gradient accumulation), `tests/test_train.py`, `run_ladder.sh`, `setup_cloud.sh`. **One Colab session ran R0–R6, the drift check and both traces hands-off in under 10 minutes: R6 fused AdamW = 243 ms, 4.94× over R0, saving 23.6 ms per step against the ~27 ms predicted.** The optimizer region in the traces is 52 ms in 32 foreach kernels, about 100 bytes moved per parameter.
+- **Day 4 (Dec 12–14):** FlashAttention §1–3.1 + Theorem 2 read; online softmax and tile/wave quantization worked through in the notes. `GPTConfig.attn_impl` ("manual" default, "sdpa" for R4), `tests/test_attn_sdpa.py` (same weights → logits and grads match), `01_perf/online_softmax.py` (exact blockwise softmax, matches to ~2e-7), `lmhead_bench.py`, `sdpa_backend_check.py`. Predictions, FlashAttention and vocab-padding Q&A and §3b in notes. **T4 results (Dec 14): R4 SDPA = 282 ms and 4.54 GB peak (−2.42 GB, exactly 24 fp16 T×T tensors), R5 vocab 50304 = 266 ms (5.5% faster, 4.30× over R0).** lm_head micro-bench: 80.2 ms at 50257 vs 51.9 ms at 50304 (1.55×), with 50264 within 4% of 50304, so alignment is what matters. SDPA backend check (D4-d): flash fails on sm 7.5 (it needs sm80 or newer), and the default call runs `fmha_cutlassF_f16_aligned_64x64_rf_sm75`, which is the memory-efficient CUTLASS kernel with 64×64 tiles.
 - **Day 3 (Dec 11–12, Colab T4):** profiler wired into `bench.py`, `torch.compile` + `record_function` labels, R2 vs R3 traces. **R3 compile = 1.53× over R2 (301 ms, 3.8× over R0)**. GEMM time unchanged, non-GEMM time halved, GPU idle ≈ 1%.
-- **Day 2 (Dec 9–10, Mac + Colab T4):** roofline bench (checkpoint 2 verified), precision rungs R0–R2 on T4. **fp16 autocast = 2.4× on T4**; TF32 is a null rung there.
-- **Day 1 (Dec 8–9, Mac):** `mlsys/perf.py` (StepTimer, flops_per_token, mfu, MemTracker), `tests/test_perf.py`, `bench.py` rung 0, MPS B sweep. Checkpoint 1 (FLOPs/token) closed book ✅, checkpoint 4 (B=4 vs B=8) explained + verified ✅. **Real MPS baseline: ~2,100 tok/s at B=4, T=256 (not 812).**
+- **Day 2 (Dec 9–10, Mac + Colab T4):** roofline bench (notes §2 confirmed on hardware), precision rungs R0–R2 on T4. **fp16 autocast = 2.4× on T4**; TF32 is a null rung there.
+- **Day 1 (Dec 8–9, Mac):** `mlsys/perf.py` (StepTimer, flops_per_token, mfu, MemTracker), `tests/test_perf.py`, `bench.py` rung 0, MPS B sweep. FLOPs/token formula derived (notes §1) and checked against `FlopCounterMode`; the B=4 vs B=8 anomaly explained and confirmed (notes §4). **Real MPS baseline: ~2,100 tok/s at B=4, T=256 (not 812).**
 
 ## Gotchas hit
 - Day 6: an odd-sized matmul can be much worse on a newer GPU: on the A100 eager, cuBLAS ran V = 50,257 on a Turing-era `cutlass_75 … align1` kernel (48.6 ms for three matmuls). Look at kernel names in the trace, not just times.
 - Day 6: on a rented pod, start long runs with `nohup … &` and watch with `tail -f`, so a dropped browser tab can't kill the run. Ctrl+C on `tail` only stops the watching.
 - Day 5: with GradScaler, call `scaler.unscale_(optimizer)` before `clip_grad_norm_`, or you clip the loss-scaled gradients (65,536 times too big) and every step gets clipped.
-- Day 5: once a run has compiled a model, the next run in the same session reuses Inductor's cache: R4 spent 36 s compiling at step 0, while R6 and the R5 drift check spent only 6–7 s. Budget compile time once per model shape on the A100, not once per rung.
+- Day 5: once a run has compiled a model, the next run in the same session reuses Inductor's cache: R4 spent 36 s compiling at step 0, while R6 and the R5 drift check spent only 6–7 s. Budget compile time once per model shape, not once per rung.
 - Day 5: in a Chrome trace every `ProfilerStep#N` appears twice (once on the CPU side and once as a GPU annotation). Count steps by unique names, or every "per step" number comes out halved.
 - Day 4: `F.scaled_dot_product_attention` returns **(B, nh, T, hs)**, the same layout as `att @ v`, so the `transpose(1, 2).contiguous().view(B, T, C)` that re-assembles the heads is still needed after it. Dropping it trips the `(B, T, C)` shape assert.
 - Day 4: Colab T4s differ by 10% or more between sessions (R3 was 301 ms on Dec 12 and 340 ms on Dec 14), so only compare rungs measured in the same session, and run a drift check. Peak memory doesn't drift, so memory comparisons across days are safe.
 - Day 4: replacing the hand-written attention outright would break HF parity and the Bridge baseline. Ladder switches go behind a `GPTConfig` flag (`attn_impl`) whose default reproduces GPT-2 exactly; `tests/test_attn_sdpa.py` proves the two paths compute the same function (logits and gradients) with the same weights.
 - Day 3: count kernels only from trace events with `cat == "kernel"`. Counting every slice on the GPU-side rows (or CPU ops) gives numbers 3–6× too big.
-- Day 3: at B=4, T=1024 eager R2 is **not** overhead-bound (GPU idle ~1%), so compile's win comes from fusion cutting HBM traffic, not from fewer launch gaps. AdamW's `multi_tensor_apply` (~46 ms/step) is untouched by compile (Day 5 target).
+- Day 3: at B=4, T=1024 eager R2 is **not** overhead-bound (GPU idle ~1%), so compile's win comes from fusion cutting HBM traffic, not from fewer launch gaps. AdamW's `multi_tensor_apply` (~46 ms/step) is untouched by compile (R6's fused AdamW removes most of it).
 - Day 3: profiler `schedule(wait=0, ...)` silently records nothing in torch 2.14/2.15; use wait=1. A `--trace` run's step times stayed within ~1% of untraced ones here, but still keep trace rows out of the ladder.
 - Day 2: `torch.autocast(device_type, dtype=None)` does **not** disable autocast. It enables it with the default dtype (fp16 on CUDA and MPS), so "fp32" R0 would really be fp16. Use `enabled=amp_dtype is not None`.
 - Day 2: `torch.cuda.is_bf16_supported()` returns **True on a T4** (it counts slow emulated bf16). Pick bf16 by compute capability ≥ (8, 0) instead, otherwise the T4 runs emulated bf16 with no GradScaler.

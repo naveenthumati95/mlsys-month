@@ -1,5 +1,5 @@
 """
-Checkpoint A: our GPT matches HF GPT2LMHeadModel.
+Parity test: our GPT matches HF GPT2LMHeadModel.
 
 Run:  pytest -q -s tests/test_hf_parity.py
 Order matters when debugging: shapes -> keys -> logits -> greedy.
@@ -76,4 +76,4 @@ def test_greedy_matches_hf(models):
 #   out.hidden_states[0]  = wte + wpe
 #   out.hidden_states[i]  = input to block i   (i = 1..11 -> output of block i-1)
 #   out.hidden_states[-1] = AFTER ln_f
-# Record yours with a loop over me.transformer.h and find the first one that diverges.
+# Record ours with a loop over me.transformer.h and find the first one that diverges.

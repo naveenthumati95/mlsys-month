@@ -1,5 +1,5 @@
 """
-Week 1 Day 4, check 4: which SDPA kernel can this GPU run, and which one does PyTorch pick by default?
+Which SDPA kernel can this GPU run, and which one does PyTorch pick by default?
 Run on the T4:  python 01_perf/sdpa_backend_check.py
 Expected on a T4 (sm75): FLASH fails (needs sm80+), EFFICIENT and MATH work, default picks EFFICIENT.
 """

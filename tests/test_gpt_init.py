@@ -1,6 +1,6 @@
 """
-Day 3: weight tying + GPT-2 init. Fast (no download).
-Run:  pytest -q -s tests/test_gpt_init.py      (then re-run test_hf_parity.py: it must still pass)
+Weight tying + GPT-2 init. Fast (no download).
+Run:  pytest -q -s tests/test_gpt_init.py      (test_hf_parity.py must still pass alongside it)
 """
 import math
 
