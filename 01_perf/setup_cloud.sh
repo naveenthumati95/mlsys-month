@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Day 6: everything after the clone on a rented GPU (RunPod "PyTorch" template). ~2 min.
-# On the pod's terminal:
+# Needs torch >= 2.4 (fused AdamW, flash SDPA, torch.compile all work there). On the pod's terminal:
 #   export GH_TOKEN=<fine-grained read-only token> GH_USER=<your github username>
 #   cd /workspace && git clone https://$GH_TOKEN@github.com/$GH_USER/mlsys-month.git && cd mlsys-month
 #   bash 01_perf/setup_cloud.sh
@@ -8,7 +8,7 @@
 set -euo pipefail
 [ -f mlsys/gpt.py ] || { echo "run me from mlsys-month/"; exit 1; }
 
-echo "== 1. GPU + torch (don't upgrade torch on the pod unless it is older than 2.5)"
+echo "== 1. GPU + torch (don't upgrade torch on the pod unless it is older than 2.4)"
 nvidia-smi --query-gpu=name,memory.total,clocks.max.sm,driver_version --format=csv
 python - <<'PY'
 import torch
@@ -18,7 +18,8 @@ print("torch", torch.__version__, "| cuda", torch.version.cuda, "|", torch.cuda.
       "| sm", cap, "| native bf16 (sm80+):", bool(cap and cap >= (8, 0)))
 major, minor = (int(x) for x in torch.__version__.split(".")[:2])
 assert ok, "no CUDA GPU visible"
-assert (major, minor) >= (2, 5), "torch is older than 2.5: pick a newer template"
+assert (major, minor) >= (2, 4), "torch is older than 2.4: pick a newer template"
+if (major, minor) < (2, 5): print("note: torch 2.4 works for this ladder, but newer is faster; do not upgrade on the pod")
 PY
 
 echo "== 2. install the repo (NOT -r requirements.txt: its torch pin would reinstall torch)"

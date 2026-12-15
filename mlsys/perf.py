@@ -183,9 +183,15 @@ def device_name(device: str) -> str:
 
 def peak_flops_for(device: str) -> float | None:
     name = device_name(device)
-    if name not in PEAK_FLOPS:
-        print(f"[perf] no PEAK_FLOPS entry for {name!r}: MFU will be empty. Add it to mlsys/perf.py.")
-    return PEAK_FLOPS.get(name)
+    if name in PEAK_FLOPS:
+        return PEAK_FLOPS[name]
+    # Day 6: cloud GPUs come with many name variants (A100-PCIE-40GB, H100 NVL, ...), so fall back on the family.
+    if "A100" in name:
+        return 312e12
+    if "H100" in name:
+        return 756e12 if "PCIe" in name else 989e12
+    print(f"[perf] no PEAK_FLOPS entry for {name!r}: MFU will be empty. Add it to mlsys/perf.py.")
+    return None
 
 
 def git_commit() -> str:

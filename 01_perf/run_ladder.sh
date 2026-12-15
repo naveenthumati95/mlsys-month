@@ -53,7 +53,7 @@ run "trace_R2" --rung 2 --B "$B" --T "$T" --warmup 5 --steps 6 --trace "$TRACE_D
 run "trace_R3" --rung 3 --B "$B" --T "$T" --warmup 5 --steps 6 --trace "$TRACE_DIR/${PREFIX}_r3_compiled.json" --csv /tmp/trace.csv
 
 echo "== 4. bundle to copy off the machine"
-OUT=/tmp/${PREFIX}_ladder.tgz
+OUT=${OUT:-/tmp/${PREFIX}_ladder.tgz}   # on a pod, OUT=/workspace/a100_ladder.tgz makes it visible in the Jupyter file browser
 tar czf "$OUT" "$CSV" "$TRACE_DIR/${PREFIX}_r2_eager.json" "$TRACE_DIR/${PREFIX}_r3_compiled.json" "$LOG_DIR" 2>/dev/null
 ls -lh "$OUT"
 
