@@ -53,13 +53,27 @@ Reference numbers (T4, sm_75): 40 SMs · 8.1 TFLOP/s fp32 · 320 GB/s · L2 4 MB
 
 ### Predictions (before running anything)
 1. **Kernel 1 (naive, `threadIdx.x` along rows of C) at M = N = K = 4096.** Sectors per warp for one inner-loop load of A and of B; total bytes if every sector came from DRAM; time at 320 GB/s; GFLOP/s (FLOPs = 2·4096³). Then why the real number will be higher (what L1/L2 catch):
-   -
+   - The 32 thread (one warp) were at the same column but different rows, so 32 sectors of A and 1 sector of B. Total = 33 * 32 B = 1056 B.
+   - For the whole matmul: warp iterations = 4096^3 / 32 = 2^31 = 2.15 billion.
+   - total bytes = 2.27 TB.
+   - time = 7.08 s.
+   - GFLPOS/s = FLOPS / time = 2 * 4096^3 / 7.08 = 19.41 GFLOP / s
+   - Most of these requests never reach DRAM: L1 catches the repeats within a block, because each 32-byte sector of A holds the values for 8 consecutive i steps and all 32 warps of the block read the same 32 rows of A, while L2 catches rows of A and columns of B that are reused by blocks on other SMs.
+
 2. **Kernel 2 (coalesced, `threadIdx.x` along columns of C).** Same sector count; predicted speed ratio kernel 2 / kernel 1:
-   -
+   - One warp now has 32 threads in the **same row** and 32 consecutive columns. The load of A[row, k] is the same address for all 32 threads, so it is a broadcast: **1 sector**. The load of B[k, col .. col+31] is 32 consecutive floats = 128 contiguous bytes: **4 sectors**, with every byte used. That is 5 sectors = **160 B per warp iteration**, against 33 sectors = 1056 B for kernel 1.
+   - Same pessimistic model (every sector from DRAM): 2³¹ warp iterations × 160 B = **344 GB → 1.07 s at 320 GB/s → 128 GFLOP/s**. The pessimistic ratio is 1056 / 160 = **6.6×**.
+   - Realistic numbers: neither kernel is really DRAM-bound once the caches work, so both will beat their pessimistic bounds. Kernel 1 is held back by the L1 having to serve **32 separate sectors per A load** even when they hit, which costs about 8 cycles of L1 throughput per warp-load instead of 1–2. A rough count (2³¹ warp-loads ÷ 40 SMs × ~8 cycles at ~1.3 GHz on a power-capped T4) gives about 0.3 s, so roughly **100–150 GFLOP/s for kernel 1**. Kernel 2 needs only 5 sectors per iteration, and all 32 warps of a block read the same B sectors, so most of its loads are L1 hits. It becomes limited by load/FMA instruction issue and L1 bandwidth (about 2 loads per FMA), not by DRAM. Estimate **~600–800 GFLOP/s for kernel 2**.
+   - **Predicted ratio kernel 2 / kernel 1 ≈ 5–7× (best guess 6×)**. Cross-check: siboehm measured 309 → 1,987 GFLOP/s (6.4×) on an A6000, which has about 2.4× the T4's bandwidth and SM throughput, so dividing his numbers by ~2.4 gives about 130 and 830 GFLOP/s.
 3. **cuBLAS (`torch.mm`, fp32) at 4096.** GFLOP/s as a % of 8.1 TFLOP/s:
-   -
+   - The fp32 peak of 8.1 TFLOP/s assumes the 1,590 MHz boost clock. On Colab the T4 is capped at 70 W, so a long SGEMM runs at a lower clock, and the real ceiling is closer to 6–6.5 TFLOP/s. cuBLAS usually reaches 80–90% of what the clock allows.
+   - Prediction: **~4.3–4.5 TFLOP/s, about 55% of 8.1**. Week 1's `roofline_bench.py` already measured fp32 `torch.mm` at 4096 on a T4: 4.34 TFLOP/s (54%) on Dec 10, which anchors this. A new session can drift by up to 13%.
+   - That puts kernel 2 at roughly **15% of cuBLAS** and kernel 1 at about 3%.
 4. **Occupancy of the 32 × 32 launch.** Blocks per SM, occupancy, and whether that means "the SM is always busy":
-   -
+   - Each block is 32 × 32 = 1024 threads, and the T4 allows at most 1024 resident threads per SM, so **1 block per SM**. Registers don't bind: a filled-in build of these kernels uses 26 registers per thread, and 26 × 1024 = 26.6K, well under 64K. There is no shared memory. So the SM holds 32 of 32 possible warps: **occupancy = 100%**.
+   - That is **not** the same as "the SM is always busy". Occupancy only counts resident warps. It says nothing about whether any of them is ready to issue. In kernel 1 most warps spend most cycles waiting on their A loads, so the schedulers often find no eligible warp, even at 100% occupancy.
+   - With only one block per SM, there is also a gap at every block boundary: when the block's last warps finish, the SM sits idle until the next block is launched onto it. A smaller block (for example 16 × 16 = 256 threads, 4 blocks per SM) would give the same 100% occupancy without that gap.
+   - Waves: a 4096² output is 128 × 128 = 16,384 blocks over 40 SMs = 409.6 waves. The last wave is 60% full, which costs under 0.1%. Wave quantization doesn't matter here.
 
 ### Measured (Colab T4, one session)
 | quantity | predicted | measured |
