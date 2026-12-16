@@ -9,6 +9,7 @@ Everything CUDA runs on a T4 through [`colab.ipynb`](colab.ipynb): run the setup
 
 - `mlsys/cuda_ext.py`: builds a `.cu` file with `torch.utils.cpp_extension.load_inline` (`-O3`, only for the current GPU's architecture), reads registers and shared memory per kernel from the binary (`cuobjdump -res-usage`), and times kernels two ways: GPU time with CUDA events (`triton.testing.do_bench`, L2 flushed) and wall time per call.
 - `csrc/vec_add.cu` + `vec_add_bench.py`: 1-D vector add and 2-D row-bias add → `results/vec_add.csv`.
+- `csrc/sgemm.cu` + `sgemm_bench.py`: SGEMM kernel 1 (naive), kernel 2 (coalesced) vs cuBLAS → `results/sgemm.csv`.
 
 ## Results (Tesla T4, Colab)
 

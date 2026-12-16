@@ -48,3 +48,34 @@ Reference numbers (T4, sm_75): 40 SMs · 8.1 TFLOP/s fp32 · 320 GB/s · L2 4 MB
 4. **Warp scheduler.** Each SM has 4 schedulers. Every cycle, each one picks one of its warps that is eligible (its next instruction's operands are ready and it isn't waiting on memory) and issues that instruction for all 32 lanes. Switching costs nothing because every resident warp's registers stay in the SM's register file the whole time (64K registers per SM; these kernels use 12 per thread). There is no context to save or restore, only a different warp to pick.
 5. **N sweep.** From 2¹⁰ to 2¹⁶ the GPU time is flat at about 5–8 µs (the fixed cost of a launch on the GPU side) and the wall time is flat at about 10–12 µs (Python → pybind → `empty_like` → launch on the CPU side). Achieved bandwidth there is tiny: 2 GB/s at 2¹⁰ and 96 GB/s at 2¹⁶. The crossover is near 130k elements, where 12N / 259 GB/s ≈ 6 µs, inside the predicted 100k–200k. Above it, time grows linearly with N (slope 1 on the log–log plot): 2¹⁸ → 2²⁰ → 2²² → 2²⁴ take 16.7 → 54.5 → 200 → 786 µs, and bandwidth levels off at 259 GB/s, 81% of 320.
 6. **Block-size sweep.** With the T4 limits (1024 threads and 16 blocks per SM), block 32 can only fill 16 × 32 = 512 thread slots (16 of 32 warps), while every block size from 64 up fills all 1024. Measured: block 32 gets 137 GB/s and the rest 258–261 GB/s, so half the warps gives about half the bandwidth. On an A100 (2048 threads and 32 blocks per SM), block 32 gives 32 × 32 = 1024 of 2048 slots, again half. Block 64 gives 32 × 64 = 2048, which is full. So the A100 sweep would have the same shape, with only block 32 slow.
+
+## Day 2: memory hierarchy, coalescing, latency hiding, occupancy → SGEMM 1 → 2
+
+### Predictions (before running anything)
+1. **Kernel 1 (naive, `threadIdx.x` along rows of C) at M = N = K = 4096.** Sectors per warp for one inner-loop load of A and of B; total bytes if every sector came from DRAM; time at 320 GB/s; GFLOP/s (FLOPs = 2·4096³). Then why the real number will be higher (what L1/L2 catch):
+   -
+2. **Kernel 2 (coalesced, `threadIdx.x` along columns of C).** Same sector count; predicted speed ratio kernel 2 / kernel 1:
+   -
+3. **cuBLAS (`torch.mm`, fp32) at 4096.** GFLOP/s as a % of 8.1 TFLOP/s:
+   -
+4. **Occupancy of the 32 × 32 launch.** Blocks per SM, occupancy, and whether that means "the SM is always busy":
+   -
+
+### Measured (Colab T4, one session)
+| quantity | predicted | measured |
+|---|---|---|
+| kernel 1 GFLOP/s @ 4096 | | |
+| kernel 2 GFLOP/s @ 4096 | | |
+| kernel 2 / kernel 1 | | |
+| cuBLAS GFLOP/s @ 4096 (% of 8.1 TF) | | |
+| registers/thread (k1, k2) | — | |
+
+### Understanding checks (closed book first)
+1. One warp's accesses to A, B and C in kernel 1 vs kernel 2 (addresses, sectors per load), and how that explains the measured speedup.
+   -
+2. Little's law. Bytes in flight across the T4 to reach 320 GB/s at ~500 ns DRAM latency; per SM.
+   -
+3. The four occupancy limits. Occupancy on the T4 for 64 registers/thread, 256-thread blocks, no shared memory.
+   -
+4. One reason more occupancy can stop helping.
+   -
