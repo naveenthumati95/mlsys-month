@@ -22,11 +22,12 @@ inline unsigned int cdiv(unsigned int a, unsigned int b) { return (a + b - 1) / 
 
 __global__ void vec_add_kernel(const float* a, const float* b, float* c, int n) {
     // TODO(you): this thread's global index, from blockIdx.x, blockDim.x and threadIdx.x.
-    int i = 0;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
     // TODO(you): bounds check, so the threads past the end of the array (in the last block) do nothing.
-    if (true) {
+    if (i < n) {
         c[i] = a[i] + b[i];
     }
+    return;
 }
 
 torch::Tensor vec_add(torch::Tensor a, torch::Tensor b, int64_t block_size) {
@@ -37,7 +38,7 @@ torch::Tensor vec_add(torch::Tensor a, torch::Tensor b, int64_t block_size) {
     auto c = torch::empty_like(a);
     int n = a.numel();
     // TODO(you): number of blocks so that blocks * block_size >= n (use cdiv above).
-    unsigned int blocks = 1;
+    unsigned int blocks = cdiv(n, block_size);
     vec_add_kernel<<<blocks, block_size, 0, c10::cuda::getCurrentCUDAStream()>>>(
         a.data_ptr<float>(), b.data_ptr<float>(), c.data_ptr<float>(), n);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -50,13 +51,14 @@ torch::Tensor vec_add(torch::Tensor a, torch::Tensor b, int64_t block_size) {
 
 __global__ void row_bias_add_kernel(const float* x, const float* bias, float* y, int M, int N) {
     // TODO(you): this thread's column (from the .x indices) and row (from the .y indices).
-    int col = 0;
-    int row = 0;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
     // TODO(you): bounds check on both row and col, and the row-major offset of element (row, col).
-    if (true) {
-        int idx = 0;
+    if (row < M && col < N) {
+        int idx = row * N + col;
         y[idx] = x[idx] + bias[col];
     }
+    return;
 }
 
 torch::Tensor row_bias_add(torch::Tensor x, torch::Tensor bias, int64_t block_x, int64_t block_y) {
@@ -68,7 +70,7 @@ torch::Tensor row_bias_add(torch::Tensor x, torch::Tensor bias, int64_t block_x,
     int M = x.size(0), N = x.size(1);
     dim3 block(block_x, block_y);
     // TODO(you): a 2-D grid with enough blocks along x to cover N columns and along y to cover M rows.
-    dim3 grid(1, 1);
+    dim3 grid(cdiv(N, block_x), cdiv(M, block_y));
     row_bias_add_kernel<<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
         x.data_ptr<float>(), bias.data_ptr<float>(), y.data_ptr<float>(), M, N);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
