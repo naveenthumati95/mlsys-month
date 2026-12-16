@@ -27,14 +27,20 @@ constexpr int BS = 32;  // block is BS x BS threads
 
 __global__ void sgemm_k1_naive(const float* A, const float* B, float* C, int M, int N, int K) {
     // TODO(you): row of C from the .x indices, column of C from the .y indices.
-    int row = 0;
-    int col = 0;
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    int col = blockIdx.y * blockDim.y + threadIdx.y;
     // TODO(you): bounds check on row and col; then the dot product of row `row` of A with column `col`
     // of B over k = 0 .. K-1 (accumulate in a float register), and write it to C at (row, col).
-    if (true) {
+    if (row < M && col < N)
+    {
         float acc = 0.0f;
-        C[0] = acc;
+        for (int k = 0; k < K; k++)
+        {
+            acc += A[row * K + k] * B[k * N + col];
+        }
+        C[row * N + col] = acc;
     }
+    return;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -43,13 +49,19 @@ __global__ void sgemm_k1_naive(const float* A, const float* B, float* C, int M, 
 
 __global__ void sgemm_k2_coalesced(const float* A, const float* B, float* C, int M, int N, int K) {
     // TODO(you): column of C from the .x indices, row of C from the .y indices.
-    int row = 0;
-    int col = 0;
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
     // TODO(you): same bounds check, dot product and write as kernel 1.
-    if (true) {
+    if (row < M && col < N)
+    {
         float acc = 0.0f;
-        C[0] = acc;
+        for (int k = 0; k < K; k++)
+        {
+            acc += A[row * K + k] * B[k * N + col];
+        }
+        C[row * N + col] = acc;
     }
+    return;
 }
 
 // ------------------------------------------------------------------------------------------------
