@@ -75,21 +75,25 @@ Reference numbers (T4, sm_75): 40 SMs · 8.1 TFLOP/s fp32 · 320 GB/s · L2 4 MB
    - With only one block per SM, there is also a gap at every block boundary: when the block's last warps finish, the SM sits idle until the next block is launched onto it. A smaller block (for example 16 × 16 = 256 threads, 4 blocks per SM) would give the same 100% occupancy without that gap.
    - Waves: a 4096² output is 128 × 128 = 16,384 blocks over 40 SMs = 409.6 waves. The last wave is 60% full, which costs under 0.1%. Wave quantization doesn't matter here.
 
-### Measured (Colab T4, one session)
+### Measured (Colab T4, one session, commit baba6c6)
 | quantity | predicted | measured |
 |---|---|---|
-| kernel 1 GFLOP/s @ 4096 | | |
-| kernel 2 GFLOP/s @ 4096 | | |
-| kernel 2 / kernel 1 | | |
-| cuBLAS GFLOP/s @ 4096 (% of 8.1 TF) | | |
-| registers/thread (k1, k2) | — | |
+| kernel 1 GFLOP/s @ 4096 | 19.4 (all-DRAM bound); ~100–150 with caches | **62.1** (2.21 s per call); 60.6 @ 1024, 61.8 @ 2048 |
+| kernel 2 GFLOP/s @ 4096 | ~600–800 | **582** (236 ms); 689 @ 1024, 604 @ 2048 |
+| kernel 2 / kernel 1 | ~6× (6.6× from sector counts) | **9.4×** @ 4096 (11.4× @ 1024, 9.8× @ 2048) |
+| cuBLAS GFLOP/s @ 4096 (% of 8.1 TF) | ~4,300–4,500 (55%) | **4,179 (52%)**; 4,729 (58%) @ 2048, 2,979 @ 1024 |
+| kernel 2 as % of cuBLAS @ 4096 | ~15% | **13.9%** (kernel 1: 1.5%) |
+| registers/thread (k1, k2) | 26 (from a clang build) | **52, 52** (nvcc); occupancy conclusion unchanged, see check 3 |
 
-### Understanding checks (closed book first)
-1. One warp's accesses to A, B and C in kernel 1 vs kernel 2 (addresses, sectors per load), and how that explains the measured speedup.
-   -
-2. Little's law. Bytes in flight across the T4 to reach 320 GB/s at ~500 ns DRAM latency; per SM.
-   -
-3. The four occupancy limits. Occupancy on the T4 for 64 registers/thread, 256-thread blocks, no shared memory.
-   -
-4. One reason more occupancy can stop helping.
-   -
+**Where the predictions held and where they didn't.**
+- **Kernel 1 landed between the two estimates:** 3.2× above the all-DRAM bound, but below the 100–150 guess. A useful way to read 62 GFLOP/s: the kernel requests 2.27 TB of sectors in total (prediction 1), and it ran in 2.21 s, so the memory system served those requests at about **1.0 TB/s**. That is about 3× DRAM bandwidth, so most requests are not going to DRAM. But it is not the near-free L1 reuse the 100–150 guess assumed either. Each warp's A load touches 32 different rows, and with 32 warps per SM that is about 1,024 different 128-byte lines (~128 KB) in play, more than the T4's L1 can hold. So the "8 consecutive k-steps from one sector" reuse is mostly lost, and nearly every A request travels to L2. Kernel 1 is effectively bound by L2 throughput for strided requests. Its speed is also flat across sizes (61–62 GFLOP/s), which fits a per-request cost rather than a data-size effect.
+- **Kernel 2 was on target** (582 vs 600–800 GFLOP/s, 13.9% vs ~15% of cuBLAS). The ratio came out bigger than predicted (9.4× vs ~6×). The sector count (33 vs 5 per warp-iteration) only covers the request side. On top of that, kernel 2's requests are cache-friendly: all 32 warps of a block read the same 4 B-sectors at the same k (same 32 columns), and the A sector is a broadcast reused for 8 k-steps. So most of kernel 2's traffic is L1 hits, while kernel 1's goes to L2.
+- **Kernel 2 slows as the size grows** (689 → 604 → 582). At 1024, A and B are 4 MB each, so a good share of the reused rows and columns stays in the 4 MB L2. At 4096 they are 64 MB each, so more requests fall through to DRAM.
+- **cuBLAS:** 4,179 GFLOP/s at 4096 is a bit below the Week 1 number (4,340 on Dec 10). 2048 is faster (4,729) than 4096. A likely reason is the 70 W power cap: a 4096 SGEMM runs for 33 ms per call back to back, long enough for the clock to drop, while 1024 is too small to fill the GPU efficiently (2,979). This is an interpretation; clocks weren't logged.
+- **Registers:** nvcc used 52 registers per thread, not the 26 from my clang build. 52 × 1024 = 53,248 ≤ 65,536, so it is still 1 block per SM and 100% occupancy. Prediction 4 stands.
+
+### Understanding checks
+1. **One warp, kernel 1 vs kernel 2.** In kernel 1 a warp is 32 consecutive rows in one column. Per k-step, its A load hits 32 addresses K × 4 = 16 KB apart: **32 sectors** for 128 useful bytes. Its B load is one address shared by all 32 threads: **1 sector**. The final C write goes to 32 rows of one column: 32 sectors, but only once per thread. In kernel 2 a warp is one row and 32 consecutive columns. Per k-step, A is one shared address (**1 sector**) and B is 128 contiguous bytes (**4 sectors**, all used), and the C write is 4 sectors. That is 33 vs 5 sector requests per k-step, 6.6× fewer. The measured 9.4× is larger because kernel 2's few sectors are also shared by the other 31 warps of its block and stay in L1, while kernel 1's 32 scattered lines per warp overflow L1 and go to L2 (≈1.0 TB/s of requests served, see above).
+2. **Little's law.** Bytes in flight = bandwidth × latency. To sustain 320 GB/s with ~500 ns DRAM latency the T4 needs 320e9 × 500e-9 = **160 KB in flight** across the GPU, which is **4 KB per SM** (40 SMs). For example, 32 resident warps each with one coalesced 128-byte load outstanding is exactly 4 KB. Day 1 fits this: vector add with block 32 had only 16 resident warps per SM, half the loads in flight, and reached about half the bandwidth (137 vs 259 GB/s). It is also consistent with the row-bias add (one DRAM load per thread instead of two) reaching less than vector add.
+3. **Occupancy limits.** Resident warps per SM are limited by whichever runs out first: (1) threads per SM (1024 on the T4), (2) blocks per SM (16), (3) registers (64K per SM, shared by all resident threads), (4) shared memory (up to 64 KB per SM). For **64 registers/thread and 256-thread blocks with no shared memory**: one block needs 64 × 256 = 16,384 registers, so registers allow 65,536 / 16,384 = 4 blocks. Threads allow 1024 / 256 = 4 blocks, and the block limit (16) doesn't bind. So 4 blocks = 1024 threads = 32 warps: **100% occupancy**. Today's kernels: 52 × 1024 = 53,248 registers per block, so 1 block per SM, also 100%. With 1024-thread blocks, anything above 64 registers per thread would not fit at all, and the launch would fail with "too many resources requested".
+4. **When more occupancy stops helping.** Once there are enough loads in flight to saturate the bottleneck (Little's law: ~4 KB per SM for DRAM), adding warps only adds waiting. Day 1 shows the plateau: block sizes 64 to 1024 all ran at 258–261 GB/s once all 32 warp slots were filled. Higher occupancy also leaves fewer registers and less shared memory per thread. Kernels that keep more data in registers (register tiling, Day 3's kernel 4 reading) can be faster at lower occupancy, because each thread does more work per load.

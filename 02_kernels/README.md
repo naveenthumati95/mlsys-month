@@ -34,9 +34,22 @@ Bytes counted as the minimum DRAM traffic: 12 B/element for c = a + b, 8 B/eleme
 
 Block 32 hits the 16-blocks-per-SM limit, leaving half the warp slots empty, and gets about half the bandwidth: a memory-bound kernel needs enough warps in flight to keep DRAM busy.
 
+### SGEMM kernels 1–2 vs cuBLAS (fp32, square, Dec 16, one session)
+GFLOP/s = 2n³ / GPU time (CUDA events, L2 flushed, median). Both kernels: 32 × 32 blocks, 52 registers/thread, 1 block/SM, 100% occupancy.
+
+| n | cuBLAS GFLOP/s | kernel 1 (naive) | kernel 2 (coalesced) | k2 / k1 | k2 % of cuBLAS |
+|---|---|---|---|---|---|
+| 1024 | 2,979 | 60.6 | 689 | 11.4× | 23.1% |
+| 2048 | 4,729 | 61.8 | 604 | 9.8× | 12.8% |
+| 4096 | 4,179 | 62.1 | 582 | 9.4× | 13.9% |
+
+Only the thread → element mapping differs between kernels 1 and 2. Kernel 1's warps read A down a column (32 sectors per load, mostly served from L2 at ~1 TB/s); kernel 2's warps read B along a row (4 sectors, shared by the whole block in L1).
+
 ## Gotchas
 - Kernel launches are asynchronous: time with CUDA events or a synchronized wall-clock window, never `time.time()` around a single call.
 - The first `load_inline` build in a fresh Colab session takes 1–3 minutes; later runs reuse the cached build until the `.cu` file changes.
 - An error inside a kernel only surfaces at the next synchronizing call. Rerun with `CUDA_LAUNCH_BLOCKING=1` to get it at the launch that caused it.
 - Colab T4 speeds drift by up to 13% between sessions: compare numbers from the same session only.
 - `do_bench` flushes L2 before each call, so its GPU time is a cold-DRAM number. A back-to-back wall-clock loop over arrays that fit in the T4's 4 MB L2 (N = 2¹⁸: 3.1 MB) runs from a warm cache and can come out *faster* than the GPU time (11.3 vs 16.7 µs). Use the L2-flushed number for bandwidth.
+- The Colab T4 is power-capped at 70 W: a long run of big kernels can lower the clock. cuBLAS reached 4.73 TFLOP/s at n = 2048 but 4.18 at n = 4096 in the same session.
+- Register counts depend on the compiler: nvcc gave 52 registers/thread for the naive SGEMM. With 1024-thread blocks, more than 64 registers/thread would make the launch fail.
