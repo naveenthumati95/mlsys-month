@@ -141,3 +141,33 @@ Plot: `results/sgemm.png` (GFLOP/s vs size, log scale, all four plus the fp32 pe
 3. **Bank conflicts in the inner loop.** A warp has one `ty` and `tx` = 0 … 31. `As[ty][kk]` is the same word for all 32 lanes: a broadcast, served in one access, no conflict. `Bs[kk][tx]` is 32 consecutive floats; word i sits in bank i mod 32, so the 32 lanes hit 32 different banks: one access, no conflict. The tile stores `As[ty][tx]` and `Bs[ty][tx]` are also 32 consecutive words. So kernel 3 has no bank conflicts. With the indices swapped (`As[tx][kk]`), the 32 lanes would read 32 words that are 32 floats apart, all in the same bank: a 32-way conflict, 32 accesses instead of 1.
 4. **Why register blocking raises arithmetic intensity with respect to shared memory.** In kernel 3 each thread computes 1 output, so every FMA needs 2 shared-memory reads (one A value, one B value): 8 bytes for 2 FLOPs, **0.25 FLOP per shared byte**. In kernel 4 each thread computes TM = 8 outputs in one column. For each `kk` it reads one B value into a register and 8 A values, then does 8 FMAs that all reuse the B register: 9 reads for 8 FMAs, about 1.1 reads per FMA instead of 2, **≈ 0.44 FLOP/B**. Kernel 5 extends this to an 8 × 8 block of outputs per thread: 8 A values + 8 B values in registers feed 64 FMAs, 16 reads for 64 FMAs = 0.25 reads per FMA, **2 FLOP/B**, 8× kernel 3. Because the reused values sit in registers, which cost nothing extra to read, shared memory stops being the bottleneck and the FMA units can run closer to their peak. The price is more registers per thread, so lower occupancy.
 5. **Kernel 3 vs Predict 2.** Predicted ~1,000 GFLOP/s (50–70% of the 1.79 TFLOP/s shared-memory ceiling), measured 834 (47%), or about 900 if adjusted for today's slower session. The ratio to kernel 2 (1.53×) matched. The fact that kernel 3 gets slower with size points to the second cost in Predict 2: the global loads for each new tile are not hidden, because the only block on the SM is waiting at the barrier. A shared-memory-only limit would be flat across sizes. Two remedies follow: more independent work per SM (smaller blocks, or several blocks per SM), or more FLOPs per shared-memory read and per tile (kernels 4–5).
+
+## Day 4: the block programming model — what Triton abstracts and what it doesn't → fused softmax
+
+Baselines in `softmax_triton.py`: **naive** = max, subtract, exp, sum, divide as separate PyTorch ops (one kernel each); **torch** = `torch.softmax`, already a hand-fused CUDA kernel; **compiled** = `torch.compile(naive)`. GB/s is effective bandwidth: 2·M·N·4 bytes (read x once, write y once) ÷ time.
+
+### Predictions (before running anything)
+1. **Bytes moved for a (4096, N) fp32 tensor.** Kernels in the naive version and the DRAM bytes each reads and writes (in units of M·N·4 B; the (M, 1) row vectors are tiny); total vs the fused kernel's 2·M·N·4 B; predicted fused speedup over naive at N = 1024:
+   -
+2. **GB/s vs N from 256 to 16384** for triton, naive, torch, compiled: where the fused kernel's advantage shrinks or the kernel slows down, and why (where does a whole row live during the computation?):
+   -
+3. **Will `torch.compile` beat, match or lose to your kernel?** One sentence:
+   -
+
+### Measured (Colab T4, one session)
+| quantity | predicted | measured |
+|---|---|---|
+| triton GB/s @ N = 1024 (% of 320) | | |
+| triton / naive speedup @ N = 1024 | | |
+| torch.softmax and compiled GB/s @ N = 1024 | | |
+| where triton slows down (N) | | |
+
+### Understanding checks (closed book first)
+1. Three things you did *not* write in Triton that you wrote by hand in CUDA on Days 1–3, and two decisions Triton still left to you.
+   -
+2. Why the masked-out entries must be −∞ and not 0.
+   -
+3. The shape of the N-sweep plot, using the byte count from Predict 1.
+   -
+4. How to change the kernel if a row were too long to fit on-chip (connect it to Week 1's online softmax).
+   -
