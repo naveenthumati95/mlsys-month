@@ -3,8 +3,9 @@
 //
 //   kernel 1: naive, one thread per element of C, threadIdx.x runs along the ROWS of C
 //   kernel 2: naive, one thread per element of C, threadIdx.x runs along the COLUMNS of C (coalesced)
+//   kernel 3: shared-memory tiling, same thread → element mapping as kernel 2
 //
-// Both use 32 x 32 = 1024-thread blocks and do identical math; only the thread → element mapping differs.
+// All three use 32 x 32 = 1024-thread blocks and do identical math; only the thread → element mapping differs.
 // Row-major: element (r, c) of an (R, C) matrix is at offset r * C + c.
 // The placeholder lines marked TODO(you) compile but give wrong answers, so the bench's correctness
 // check fails until they are filled in.
@@ -65,6 +66,40 @@ __global__ void sgemm_k2_coalesced(const float* A, const float* B, float* C, int
 }
 
 // ------------------------------------------------------------------------------------------------
+// Kernel 3: shared-memory tiling. Same mapping as kernel 2 (one thread per element of C, threadIdx.x
+// along columns). The block walks along K one BS-wide tile at a time: for each tile, the whole block
+// copies a BS x BS tile of A (rows of this block, columns t .. t+BS-1) and a BS x BS tile of B
+// (rows t .. t+BS-1, columns of this block) into shared memory, and then every thread reads its row of
+// As and its column of Bs from shared memory instead of from global memory.
+// Each thread loads exactly one element of each tile: element (ty, tx) of the tile.
+// No thread may return early: every thread of the block must reach every __syncthreads().
+
+__global__ void sgemm_k3_smem(const float* A, const float* B, float* C, int M, int N, int K) {
+    __shared__ float As[BS][BS];
+    __shared__ float Bs[BS][BS];
+    int tx = threadIdx.x, ty = threadIdx.y;
+    int row = blockIdx.y * BS + ty;  // row of C (and of A) this thread owns
+    int col = blockIdx.x * BS + tx;  // column of C (and of B) this thread owns
+    float acc = 0.0f;
+
+    for (int t = 0; t < K; t += BS) {  // t = first k index covered by this tile
+        // TODO(you): As[ty][tx] = element (row, t + tx) of A, or 0.0f if that element is outside A.
+        As[ty][tx] = 0.0f;
+        // TODO(you): Bs[ty][tx] = element (t + ty, col) of B, or 0.0f if that element is outside B.
+        Bs[ty][tx] = 0.0f;
+        // TODO(you): barrier, so the whole tile is loaded before anyone reads it.
+
+        // TODO(you): accumulate this tile's part of the dot product into acc, reading only As and Bs
+        // (loop over the BS positions of the tile).
+
+        // TODO(you): barrier, so nobody overwrites As/Bs with the next tile while others still read them.
+    }
+    if (row < M && col < N) {
+        C[row * N + col] = acc;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
 
 torch::Tensor sgemm(torch::Tensor A, torch::Tensor B, int64_t kernel) {
     CHECK_INPUT(A);
@@ -80,6 +115,9 @@ torch::Tensor sgemm(torch::Tensor A, torch::Tensor B, int64_t kernel) {
     } else if (kernel == 2) {
         dim3 grid(cdiv(N, BS), cdiv(M, BS));  // x over columns, y over rows
         sgemm_k2_coalesced<<<grid, block, 0, stream>>>(A.data_ptr<float>(), B.data_ptr<float>(), C.data_ptr<float>(), M, N, K);
+    } else if (kernel == 3) {
+        dim3 grid(cdiv(N, BS), cdiv(M, BS));  // x over columns, y over rows (as kernel 2)
+        sgemm_k3_smem<<<grid, block, 0, stream>>>(A.data_ptr<float>(), B.data_ptr<float>(), C.data_ptr<float>(), M, N, K);
     } else {
         TORCH_CHECK(false, "unknown kernel ", kernel);
     }

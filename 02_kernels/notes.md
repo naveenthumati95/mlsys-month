@@ -97,3 +97,33 @@ Reference numbers (T4, sm_75): 40 SMs · 8.1 TFLOP/s fp32 · 320 GB/s · L2 4 MB
 2. **Little's law.** Bytes in flight = bandwidth × latency. To sustain 320 GB/s with ~500 ns DRAM latency the T4 needs 320e9 × 500e-9 = **160 KB in flight** across the GPU, which is **4 KB per SM** (40 SMs). For example, 32 resident warps each with one coalesced 128-byte load outstanding is exactly 4 KB. Day 1 fits this: vector add with block 32 had only 16 resident warps per SM, half the loads in flight, and reached about half the bandwidth (137 vs 259 GB/s). It is also consistent with the row-bias add (one DRAM load per thread instead of two) reaching less than vector add.
 3. **Occupancy limits.** Resident warps per SM are limited by whichever runs out first: (1) threads per SM (1024 on the T4), (2) blocks per SM (16), (3) registers (64K per SM, shared by all resident threads), (4) shared memory (up to 64 KB per SM). For **64 registers/thread and 256-thread blocks with no shared memory**: one block needs 64 × 256 = 16,384 registers, so registers allow 65,536 / 16,384 = 4 blocks. Threads allow 1024 / 256 = 4 blocks, and the block limit (16) doesn't bind. So 4 blocks = 1024 threads = 32 warps: **100% occupancy**. Today's kernels: 52 × 1024 = 53,248 registers per block, so 1 block per SM, also 100%. With 1024-thread blocks, anything above 64 registers per thread would not fit at all, and the launch would fail with "too many resources requested".
 4. **When more occupancy stops helping.** Once there are enough loads in flight to saturate the bottleneck (Little's law: ~4 KB per SM for DRAM), adding warps only adds waiting. Day 1 shows the plateau: block sizes 64 to 1024 all ran at 258–261 GB/s once all 32 warp slots were filled. Higher occupancy also leaves fewer registers and less shared memory per thread. Kernels that keep more data in registers (register tiling, Day 3's kernel 4 reading) can be faster at lower occupancy, because each thread does more work per load.
+
+## Day 3: shared-memory tiling, the matmul roofline, register blocking → SGEMM 3
+
+### Predictions (before running anything)
+1. **Kernel 3's global arithmetic intensity with BLOCK = 32.** Bytes one block loads from global memory over the whole K loop, its FLOPs, the ratio, compared with kernel 2 and with the T4's ridge point (~25 FLOP/byte). Still DRAM-bound?
+   -
+2. **Kernel 3's GFLOP/s at 4096**, and as a % of cuBLAS. If the new bottleneck is shared memory (two shared loads per FMA), estimate that limit:
+   -
+3. **Occupancy of kernel 3.** 1024-thread blocks plus 2 × 32 × 32 × 4 B = 8 KB of shared memory: blocks per SM, and what happens to the SM at each `__syncthreads()` with one resident block:
+   -
+
+### Measured (Colab T4, one session)
+| quantity | predicted | measured |
+|---|---|---|
+| kernel 3 GFLOP/s @ 4096 (% of cuBLAS) | | |
+| kernel 3 / kernel 2 | | |
+| kernel 1, kernel 2, cuBLAS @ 4096 (same session) | — | |
+| registers/thread and shared memory/block (k3) | — | |
+
+### Understanding checks (closed book first)
+1. **Checkpoint 1:** why kernel 1 is slow and what kernels 2 and 3 fix, with each one's global arithmetic intensity.
+   -
+2. What goes wrong without the first `__syncthreads()`? Without the second?
+   -
+3. Bank conflicts in kernel 3's inner loop: `As[ty][k]` and `Bs[k][tx]` for one warp.
+   -
+4. Why register blocking (kernel 4) raises arithmetic intensity with respect to shared memory: one paragraph with a count.
+   -
+5. Kernel 3 measured vs Predict 2, and which bottleneck the result points to.
+   -

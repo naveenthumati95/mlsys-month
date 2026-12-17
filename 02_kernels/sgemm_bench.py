@@ -4,7 +4,7 @@ SGEMM kernels (02_kernels/csrc/sgemm.cu) vs cuBLAS (torch.mm in fp32), on square
 Run from mlsys-month/ on a CUDA GPU (Colab T4):
   python 02_kernels/sgemm_bench.py                         # kernels 1,2 + cuBLAS at 1024, 2048, 4096
   python 02_kernels/sgemm_bench.py --only correct          # build + registers + correctness only
-  python 02_kernels/sgemm_bench.py --kernels 1,2 --sizes 1024,2048
+  python 02_kernels/sgemm_bench.py --kernels 1,2,3 --plot   # Day 3: all kernels + results/sgemm.png
 
 FLOPs = 2·M·N·K (one multiply + one add per term of each dot product). GFLOP/s = FLOPs / GPU time.
 GPU time: CUDA events, L2 flushed before each call, median (mlsys/cuda_ext.py). Every row goes to
@@ -48,6 +48,8 @@ def main():
     p.add_argument("--only", choices=["correct"], default=None)
     p.add_argument("--csv", default="02_kernels/results/sgemm.csv")
     p.add_argument("--verbose_build", action="store_true")
+    p.add_argument("--plot", default=None, nargs="?", const="02_kernels/results/sgemm.png",
+                   help="save GFLOP/s vs size for this run (default path results/sgemm.png)")
     args = p.parse_args()
     kernels = [int(k) for k in args.kernels.split(",")]
     sizes = [int(s) for s in args.sizes.split(",")]
@@ -67,6 +69,7 @@ def main():
         return
 
     print(f"\n{info['device']}: fp32 peak {peak / 1e12:.1f} TFLOP/s" if peak else info["device"])
+    results = {}  # impl name -> [(n, GFLOP/s)]
     print(f"{'size':>6s} | {'impl':>22s} | {'gpu ms':>9s} {'GFLOP/s':>9s} {'% cuBLAS':>9s} {'% peak':>7s}")
     for n in sizes:
         A, B = torch.randn(n, n, device="cuda"), torch.randn(n, n, device="cuda")
@@ -82,12 +85,41 @@ def main():
             u = usage.get(KERNEL_NAMES.get(k, ""), {})
             print(f"{n:6d} | {name:>22s} | {us / 1e3:9.2f} {gf:9.1f} {100 * gf / cublas_gf:8.1f}% "
                   f"{(100 * gf * 1e9 / peak) if peak else float('nan'):6.1f}%")
+            results.setdefault(name, []).append((n, gf))
             append_csv(args.csv, info | {
                 "kernel": k, "impl": name, "M": n, "N": n, "K": n, "gpu_us": round(us, 1),
                 "gflops": round(gf, 1), "pct_cublas": round(100 * gf / cublas_gf, 1),
                 "regs": u.get("regs", ""), "smem": u.get("smem", ""),
             })
         del A, B
+    if args.plot:
+        plot(results, info, peak, args.plot)
+
+
+def plot(results, info, peak, path):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    for name, pts in results.items():
+        xs, ys = zip(*pts)
+        ax.plot(xs, ys, marker="o", label=name)
+    if peak:
+        ax.axhline(peak / 1e9, color="gray", ls="--", lw=1, label=f"fp32 peak {peak / 1e12:.1f} TFLOP/s")
+    ax.set_xscale("log", base=2)
+    ax.set_yscale("log")
+    ax.set_xticks([n for n, _ in next(iter(results.values()))])
+    ax.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
+    ax.set_xlabel("M = N = K")
+    ax.set_ylabel("GFLOP/s (log)")
+    ax.set_title(f"SGEMM on {info['device']}: hand-written kernels vs cuBLAS")
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    print(f"[plot] saved {path}")
 
 
 if __name__ == "__main__":
