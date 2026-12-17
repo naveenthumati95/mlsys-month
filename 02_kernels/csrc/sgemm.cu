@@ -84,15 +84,19 @@ __global__ void sgemm_k3_smem(const float* A, const float* B, float* C, int M, i
 
     for (int t = 0; t < K; t += BS) {  // t = first k index covered by this tile
         // TODO(you): As[ty][tx] = element (row, t + tx) of A, or 0.0f if that element is outside A.
-        As[ty][tx] = 0.0f;
+        As[ty][tx] = (row < M && t + tx < K) ? A[row * K + t + tx] : 0.0f;
         // TODO(you): Bs[ty][tx] = element (t + ty, col) of B, or 0.0f if that element is outside B.
-        Bs[ty][tx] = 0.0f;
+        Bs[ty][tx] = (t + ty < K && col < N) ? B[(t + ty) * N + col] : 0.0f;
         // TODO(you): barrier, so the whole tile is loaded before anyone reads it.
-
+        __syncthreads();
         // TODO(you): accumulate this tile's part of the dot product into acc, reading only As and Bs
         // (loop over the BS positions of the tile).
-
+        for (int i = 0; i < BS; i++)
+        {
+            acc += As[ty][i] * Bs[i][tx];
+        }
         // TODO(you): barrier, so nobody overwrites As/Bs with the next tile while others still read them.
+        __syncthreads();
     }
     if (row < M && col < N) {
         C[row * N + col] = acc;
