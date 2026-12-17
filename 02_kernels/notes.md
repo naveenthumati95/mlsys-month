@@ -102,9 +102,17 @@ Reference numbers (T4, sm_75): 40 SMs · 8.1 TFLOP/s fp32 · 320 GB/s · L2 4 MB
 
 ### Predictions (before running anything)
 1. **Kernel 3's global arithmetic intensity with BLOCK = 32.** Bytes one block loads from global memory over the whole K loop, its FLOPs, the ratio, compared with kernel 2 and with the T4's ridge point (~25 FLOP/byte). Still DRAM-bound?
-   -
+   - It loads the whole respective rows and columns in both A and B, so Bytes = (32 * K + 32 * K) * 4 B = 256K B
+   - We are basically multiplying a 32 X K matrix with K X 32, so FLOPs = 2 * (32 * K * 32) = 2048K B
+   - AI for Kernel 3 = FLOPs / Bytes = 8 vs AI for Kernel 2 = 0.25.
+   - Comparing to T4's ridge point (25 FLOP / byte) we conclude that Kernel 3 is still memory-bound.
 2. **Kernel 3's GFLOP/s at 4096**, and as a % of cuBLAS. If the new bottleneck is shared memory (two shared loads per FMA), estimate that limit:
-   -
+   - **Find the smallest ceiling, not just the DRAM one.** Kernel 3 is below the ridge point on paper (8 vs ~25 FLOP/byte), but three resources each cap its speed, and the tightest one wins. Clock: ~1.4 GHz, because the 70 W cap keeps a long SGEMM below the 1.59 GHz boost.
+   - **DRAM ceiling:** 8 FLOP/byte × 320 GB/s = **2.56 TFLOP/s**. This assumes every tile byte comes from DRAM. Really it is higher, because L2 catches the reuse: all 128 blocks in one row of the grid load the same A tiles, and all 128 in one column load the same B tiles.
+   - **Shared-memory ceiling:** in the inner loop a warp does, per `kk`, one load of `As[ty][kk]` (all 32 lanes read the same word: a broadcast, 1 access) and one load of `Bs[kk][tx]` (32 consecutive words in 32 different banks: no conflict, 1 access), then 32 FMAs = 64 FLOPs. A T4 SM serves about 1 shared-memory access per cycle (32 banks × 4 B = 128 B/cycle), so the SM gets at most 64 / 2 = 32 FLOP/cycle. × 40 SMs × 1.4 GHz = **1.79 TFLOP/s**.
+   - **FMA ceiling:** 64 fp32 lanes × 2 FLOP = 128 FLOP/cycle per SM → 40 × 128 × 1.4 GHz = **7.2 TFLOP/s**. The shared-memory ceiling is only 25% of this, so shared memory, not DRAM or the FMA units, is the binding limit. That is the problem register blocking (kernel 4) solves: each shared load feeds several FMAs.
+   - **From ceiling to realistic.** Three costs keep kernel 3 below 1.79 TFLOP/s. (a) Every 32-step tile starts with 2 global loads per thread and 2 shared stores. (b) With one 1024-thread block per SM, each `__syncthreads()` stalls the whole SM, so the ~500-cycle global-load latency of the next tile is not hidden behind compute: per tile the SM spends ~2,048 cycles on shared-memory reads (32 steps × 2 accesses × 32 warps) and then waits roughly 500–800 cycles for the next tile, about 70–80% useful. (c) Loop and index instructions take issue slots. Expect **~50–70% of the shared-memory ceiling**.
+   - **Prediction: ~1,000 GFLOP/s at 4096 (range 850–1,250).** That is **~1.7× kernel 2** (582) and **~24% of cuBLAS** (4,179). Cross-check: siboehm saw kernel 3 run ~1.5× faster than kernel 2, which would give ~870 here, inside the range.
 3. **Occupancy of kernel 3.** 1024-thread blocks plus 2 × 32 × 32 × 4 B = 8 KB of shared memory: blocks per SM, and what happens to the SM at each `__syncthreads()` with one resident block:
    -
 
