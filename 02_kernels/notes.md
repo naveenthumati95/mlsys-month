@@ -118,22 +118,26 @@ Reference numbers (T4, sm_75): 40 SMs · 8.1 TFLOP/s fp32 · 320 GB/s · L2 4 MB
    - **What happens at each `__syncthreads()`:** all 32 resident warps belong to the same block, so a warp that reaches the barrier has to wait for the slowest of the other 31. Right after the first barrier of a tile everyone computes. Then comes the second barrier, then everyone issues the next tile's global loads at the same moment and waits ~500 cycles for them. During that wait no warp on the SM has anything to do, because there is no second block whose warps could compute meanwhile. So 100% occupancy here does **not** mean the latency is hidden. The SM goes idle once per tile, 128 times per block at K = 4096 (256 barriers in all).
    - **How this would normally be avoided:** with smaller blocks (for example 16 × 16 = 256 threads and 2 KB of shared memory) 4 blocks fit per SM, and while one block waits at its barrier the other three keep the SM busy. But a 16-wide tile halves the reuse (global AI drops from 8 to 4 FLOP/byte). Kernels 4–5 solve both problems by giving each thread several outputs instead of shrinking the tile.
 
-### Measured (Colab T4, one session)
+### Measured (Colab T4, one session, Dec 17)
 | quantity | predicted | measured |
 |---|---|---|
-| kernel 3 GFLOP/s @ 4096 (% of cuBLAS) | | |
-| kernel 3 / kernel 2 | | |
-| kernel 1, kernel 2, cuBLAS @ 4096 (same session) | — | |
-| registers/thread and shared memory/block (k3) | — | |
+| kernel 3 GFLOP/s @ 4096 (% of cuBLAS) | ~1,000 (850–1,250), ~24% | **834 (22.3%)**; 947 @ 1024, 874 @ 2048 |
+| kernel 3 / kernel 2 | ~1.7× (siboehm's ratio: ~1.5×) | **1.53×** @ 4096 (1.47× @ 1024, 1.53× @ 2048) |
+| kernel 3 as % of the shared-memory ceiling (1.79 TF) | 50–70% | **47%** |
+| kernel 1, kernel 2, cuBLAS @ 4096 (same session) | — | 62.1, 546, 3,749 GFLOP/s |
+| registers/thread and shared memory/block (k3) | ≤ 64 regs (else the launch fails); 8 KB | **42 registers, 8,192 B** → 42 × 1024 = 43K ≤ 64K: 1 block/SM, 100% occupancy |
 
-### Understanding checks (closed book first)
-1. **Checkpoint 1:** why kernel 1 is slow and what kernels 2 and 3 fix, with each one's global arithmetic intensity.
-   -
-2. What goes wrong without the first `__syncthreads()`? Without the second?
-   -
-3. Bank conflicts in kernel 3's inner loop: `As[ty][k]` and `Bs[k][tx]` for one warp.
-   -
-4. Why register blocking (kernel 4) raises arithmetic intensity with respect to shared memory: one paragraph with a count.
-   -
-5. Kernel 3 measured vs Predict 2, and which bottleneck the result points to.
-   -
+Plot: `results/sgemm.png` (GFLOP/s vs size, log scale, all four plus the fp32 peak).
+
+**Where the predictions held and where they didn't.**
+- **Ratio and % of cuBLAS were close; the absolute number was a bit low.** Kernel 3 is 1.53× kernel 2, right on siboehm's ratio, and 22% of cuBLAS against a predicted 24%. But 834 GFLOP/s is just under the predicted range, at 47% of the shared-memory ceiling instead of 50–70%.
+- **This whole session ran slower than Day 2's.** cuBLAS got 3,749 GFLOP/s at 4096 today vs 4,179 yesterday (−10%), and kernel 2 got 546 vs 582 (−6%). That is the usual Colab T4 drift (up to 13%), probably a lower clock today. Adjusting for it, kernel 3 would be near 900 GFLOP/s, inside the range. Ratios within one session are still valid.
+- **Kernel 3 slows down as the matrix grows (947 → 874 → 834).** A kernel limited only by shared-memory throughput would run at the same speed at every size, because the inner loop is identical. The drop means part of the time goes to waiting for tile loads from global memory, and that wait grows as fewer tiles hit in L2 (A and B are 4 MB each at 1024 vs 64 MB at 4096). That is the per-tile barrier stall from Predict 3: with one block per SM, nothing covers the global-load latency. So kernel 3 is limited by shared-memory throughput **plus** exposed load latency at the barriers, not by shared memory alone.
+- **Registers:** 42, below the 64 limit. Unlike Day 2, nvcc used about the same count as the clang build (40).
+
+### Understanding checks
+1. **Checkpoint 1: why kernel 1 is slow and what kernels 2 and 3 fix.** All three do 2·M·N·K FLOPs; they differ in how many bytes they make the memory system fetch per FLOP. **Kernel 1:** a warp is 32 rows of one column, so each step its A load hits 32 addresses K floats apart (32 sectors) and its B load is a broadcast (1 sector): 33 sectors = 1,056 B requested for 64 FLOPs, **≈ 0.06 FLOP per requested byte**. The 32 scattered lines per warp overflow L1, so most of those requests go to L2: 62 GFLOP/s. **Kernel 2** swaps the mapping so a warp is one row and 32 consecutive columns: A is a broadcast (1 sector), B is 128 contiguous bytes (4 sectors), 160 B for 64 FLOPs, **≈ 0.4 FLOP/B**, and the block's 32 warps share those B sectors in L1: 546–582 GFLOP/s (9.4×). It fixes the access pattern but still loads every A and B element once per output: each thread reads 2K floats for 2K FLOPs, a global AI of **0.25 FLOP/B**. **Kernel 3** fixes the reuse: each block copies a 32 × 32 tile of A and of B into shared memory once and every thread reads it 32 times, so global traffic drops 32×, to **8 FLOP/B**. That moves the limit from global memory to shared memory (and barrier stalls): 834 GFLOP/s, 1.5× kernel 2. It is still only 22% of cuBLAS, because each FMA still needs two shared-memory reads.
+2. **The two barriers.** Without the **first** `__syncthreads()`, a warp can start the inner loop before other warps have written their elements of As and Bs, so it reads stale values from the previous tile (or uninitialized memory on the first tile) and computes wrong sums. Without the **second**, a fast warp can finish its inner loop, go on to the next tile and overwrite As/Bs while slower warps are still reading the current tile, so they mix two tiles. Both bugs depend on timing, so they appear and disappear between runs and sizes.
+3. **Bank conflicts in the inner loop.** A warp has one `ty` and `tx` = 0 … 31. `As[ty][kk]` is the same word for all 32 lanes: a broadcast, served in one access, no conflict. `Bs[kk][tx]` is 32 consecutive floats; word i sits in bank i mod 32, so the 32 lanes hit 32 different banks: one access, no conflict. The tile stores `As[ty][tx]` and `Bs[ty][tx]` are also 32 consecutive words. So kernel 3 has no bank conflicts. With the indices swapped (`As[tx][kk]`), the 32 lanes would read 32 words that are 32 floats apart, all in the same bank: a 32-way conflict, 32 accesses instead of 1.
+4. **Why register blocking raises arithmetic intensity with respect to shared memory.** In kernel 3 each thread computes 1 output, so every FMA needs 2 shared-memory reads (one A value, one B value): 8 bytes for 2 FLOPs, **0.25 FLOP per shared byte**. In kernel 4 each thread computes TM = 8 outputs in one column. For each `kk` it reads one B value into a register and 8 A values, then does 8 FMAs that all reuse the B register: 9 reads for 8 FMAs, about 1.1 reads per FMA instead of 2, **≈ 0.44 FLOP/B**. Kernel 5 extends this to an 8 × 8 block of outputs per thread: 8 A values + 8 B values in registers feed 64 FMAs, 16 reads for 64 FMAs = 0.25 reads per FMA, **2 FLOP/B**, 8× kernel 3. Because the reused values sit in registers, which cost nothing extra to read, shared memory stops being the bottleneck and the FMA units can run closer to their peak. The price is more registers per thread, so lower occupancy.
+5. **Kernel 3 vs Predict 2.** Predicted ~1,000 GFLOP/s (50–70% of the 1.79 TFLOP/s shared-memory ceiling), measured 834 (47%), or about 900 if adjusted for today's slower session. The ratio to kernel 2 (1.53×) matched. The fact that kernel 3 gets slower with size points to the second cost in Predict 2: the global loads for each new tile are not hidden, because the only block on the SM is waiting at the barrier. A shared-memory-only limit would be flat across sizes. Two remedies follow: more independent work per SM (smaller blocks, or several blocks per SM), or more FLOPs per shared-memory read and per tile (kernels 4–5).

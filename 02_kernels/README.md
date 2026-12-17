@@ -45,6 +45,17 @@ GFLOP/s = 2n³ / GPU time (CUDA events, L2 flushed, median). Both kernels: 32 ×
 
 Only the thread → element mapping differs between kernels 1 and 2. Kernel 1's warps read A down a column (32 sectors per load, mostly served from L2 at ~1 TB/s); kernel 2's warps read B along a row (4 sectors, shared by the whole block in L1).
 
+### SGEMM kernels 1–3 vs cuBLAS (fp32, square, Dec 17, one session)
+![SGEMM GFLOP/s vs size](results/sgemm.png)
+
+| n | cuBLAS | kernel 1 (naive) | kernel 2 (coalesced) | kernel 3 (shared-memory tiles) | k3 / k2 | k3 % of cuBLAS |
+|---|---|---|---|---|---|---|
+| 1024 | 3,684 | 61.2 | 645 | 947 | 1.47× | 25.7% |
+| 2048 | 4,297 | 61.9 | 570 | 874 | 1.53× | 20.3% |
+| 4096 | 3,749 | 62.1 | 546 | 834 | 1.53× | 22.3% |
+
+Kernel 3: 42 registers/thread, 8 KB shared memory/block, 1 block/SM. Each block copies 32 × 32 tiles of A and B into shared memory and reuses each element 32 times, raising global arithmetic intensity from 0.25 to 8 FLOP/byte. Its new limits are shared-memory throughput (two shared reads per FMA cap it at ~1.8 TFLOP/s on the T4) and the global-load latency exposed at each tile barrier, which is why it slows slightly as n grows. This session ran ~10% slower than Dec 16 (cuBLAS 3,749 vs 4,179 at 4096): compare ratios within a session.
+
 ## Gotchas
 - Kernel launches are asynchronous: time with CUDA events or a synchronized wall-clock window, never `time.time()` around a single call.
 - The first `load_inline` build in a fresh Colab session takes 1–3 minutes; later runs reuse the cached build until the `.cu` file changes.
