@@ -201,21 +201,37 @@ Not part of the Week 2 plan. Reading: siboehm, kernel 4 and kernel 5 sections (h
    - **Kernel 5:** ceiling ~4.8 TFLOP/s (shared memory with the bank conflicts), FMA ceiling 7.2. The 70 W power cap also lowers the clock on FMA-heavy kernels (cuBLAS itself only reaches ~4.2 TFLOP/s, ~58% of peak). Expect ~60% of 4.8 → **~2,800 GFLOP/s at 4096 (range 2,300–3,400)**, **~1.5× kernel 4**, **~3.4× kernel 3**, **~70% of cuBLAS**. Cross-check: siboehm's kernel 5 is 1.88× his kernel 4 and 68.7% of cuBLAS; the % of cuBLAS matches, the ratio to kernel 4 should come out smaller here because the power cap squeezes the faster kernel more.
    - **Size dependence:** at n = 1024 kernel 5 has only 8 × 8 = 64 blocks for 40 SMs × 2 slots = 80 slots, so the GPU is under-filled and kernel 5 should be noticeably slower at 1024 than at 2048/4096. Kernel 4 has 256 blocks at 1024 (3.2 waves of 80), a smaller tail effect.
 
-### Measured (Colab T4, one session)
+### Measured (Colab T4, one session, Dec 18, commit 67d3659)
 | quantity | predicted | measured |
 |---|---|---|
-| kernel 4 GFLOP/s @ 4096 (% of cuBLAS) | | |
-| kernel 5 GFLOP/s @ 4096 (% of cuBLAS) | | |
-| kernel 4 / kernel 3, kernel 5 / kernel 4 | | |
-| registers/thread and blocks/SM (k4, k5) | | |
-| kernels 1-3 and cuBLAS @ 4096 (same session) | — | |
+| kernel 4 GFLOP/s @ 4096 (% of cuBLAS) | ~1,900 (1,600–2,400), ~48% | **1,750 (42.2%)**; 1,928 @ 1024, 1,854 @ 2048 |
+| kernel 5 GFLOP/s @ 4096 (% of cuBLAS) | ~2,800 (2,300–3,400), ~70% | **2,633 (63.4%)**; 2,578 @ 1024, 2,720 @ 2048 |
+| kernel 4 / kernel 3, kernel 5 / kernel 4 | ~2.3×, ~1.5× | **1.98×, 1.50×** (kernel 5 / kernel 3 = 2.98×) |
+| % of the shared-memory ceiling (k4 3.2 TF, k5 4.8 TF) | 55–65%, ~60% | **55%, 55%** |
+| registers/thread → blocks/SM (k4, k5) | k4 ~35–45 → 2 blocks (32 warps); k5 ~100–128 → 2 blocks (16 warps) | **k4 66 → 1 block (16 warps, limited by registers)**; **k5 110 → 2 blocks (16 warps, limited by registers)** |
+| shared memory/block (k4, k5) | 4 KB, 8 KB | 4,096 B, 8,192 B |
+| cuBLAS, k1, k2, k3 @ 4096 (same session) | — | 4,151, 62.0, 569, 884 GFLOP/s |
 
-Plot: `results/sgemm_k45.png`.
+Plot: `results/sgemm_k45.png` (GFLOP/s vs size, log scale, all six plus the fp32 peak).
+
+**Where the predictions held and where they didn't.**
+- **Both speeds landed inside the predicted ranges, a bit below the centre.** Kernel 4 reached 1,750 GFLOP/s and kernel 5 2,633, both at 55% of their shared-memory ceilings. Kernel 5 / kernel 4 = 1.50× was exactly the prediction. Kernel 4 / kernel 3 was 1.98× instead of ~2.3× (siboehm: 2.84×), and the register count explains why.
+- **Kernel 4's registers were the big miss: 66, not ~40.** Most likely nvcc fully unrolls the `dotIdx` and `i` loops and loads As values into registers ahead of the FMAs that use them, which buys instruction-level parallelism but costs registers. At 66 registers a warp needs 9 × 256 = 2,304 registers, so only 28 warps fit in 65,536, which is less than the 32 warps of two 512-thread blocks. Kernel 4 therefore runs **1 block/SM (16 warps)**, not 2. With one block per SM, nothing covers the global-load wait at each barrier, the same problem kernel 3 had, and kernel 4 also slows as n grows (1,928 → 1,854 → 1,750), like kernel 3 (970 → 915 → 884).
+- **Kernel 5 behaved as predicted: 110 registers, 2 blocks/SM.** With two blocks per SM, one block's barrier wait is covered by the other, and kernel 5 is flat across sizes (2,578 / 2,720 / 2,633).
+- **The predicted dip for kernel 5 at n = 1024 was small: −5% vs 2048.** 64 blocks for 80 slots leaves 16 SMs with one block instead of two, but one block of 8 warps with 64 independent FMAs each still keeps an SM fairly busy. At 1024 kernel 5 reaches 85% of cuBLAS, because cuBLAS itself is weak at that size (3,042 GFLOP/s).
+- **This session ran at normal speed.** cuBLAS got 4,151 GFLOP/s at 4096 (Dec 16: 4,179; Dec 17: 3,749), and kernel 3 got 884 vs 834 on Dec 17, so the Dec 17 session was the slow one.
 
 ### Understanding checks
 1. Why kernel 5 is faster than kernel 4, in shared-memory accesses per FMA and in global bytes per FLOP.
-   -
+   - **Shared memory.** Per `dotIdx` a kernel 4 warp makes 9 accesses for 8 warp-FMAs (1.1 per warp-FMA, 57 FLOP/cycle per SM), and a kernel 5 warp makes 48 accesses for 64 warp-FMAs (0.75 per warp-FMA, 85 FLOP/cycle), even with its bank conflicts. Kernel 3 needed 2 per warp-FMA. Holding an 8 × 8 block of outputs lets each loaded A value be reused across 8 columns and each B value across 8 rows, instead of reusing only the B value as kernel 4 does.
+   - **Global memory.** The C tile per block grows from 64 × 64 to 128 × 128, so global arithmetic intensity doubles from 16 to 32 FLOP/byte: half the global bytes per FLOP, and half as many tile loads and barriers per FLOP.
+   - **Occupancy.** Kernel 5 keeps 2 blocks/SM (110 registers × 256 threads), while kernel 4 drops to 1 block/SM (66 × 512), so kernel 5 also hides the barrier waits that kernel 4 exposes. Together: 1.50× at 4096.
 2. Bank conflicts in kernel 5's inner loop: for one warp (tid 0 … 31), which `threadRow` and `threadCol` values does it have, and how many distinct shared-memory words does it read for `regM` and for `regN` at one `dotIdx`?
-   -
+   - `threadCol = tid % 16` and `threadRow = tid / 16`, so warp 0 has `threadCol` 0 … 15 (each twice) and `threadRow` 0 and 1.
+   - **regM[i]** reads `As[(threadRow·8 + i)·8 + dotIdx]`: **2 distinct words**, one per `threadRow`, 64 words apart. 64 is a multiple of 32, so both words are in the same bank: a **2-way conflict**, 2 wavefronts per load (16 for all 8 values of `i`).
+   - **regN[j]** reads `Bs[dotIdx·128 + threadCol·8 + j]`: **16 distinct words** (the two `threadRow` halves read the same ones, a broadcast), 8 words apart, so they fall in only 4 banks (j, 8 + j, 16 + j, 24 + j) with 4 words each: a **4-way conflict**, 4 wavefronts per load (32 for all 8 values of `j`).
+   - That is 48 wavefronts per `dotIdx` where a conflict-free layout would need 16. These conflicts are why kernel 5's ceiling is 4.8 TFLOP/s instead of the FMA ceiling (7.2), and they are what siboehm's kernel 6 (transposed As, vectorized loads) and kernel 10 (warptiling) remove.
 3. What is still between kernel 5 and cuBLAS? Name two of the steps in siboehm's kernels 6–10 and the cost each one removes.
-   -
+   - **Kernel 6, vectorized memory access:** global loads become 128-bit (`float4`) loads, and As is stored transposed in shared memory so that `regM` is 8 contiguous floats read with two 128-bit shared loads. This removes most of the shared-memory instructions and the 2-way conflict on As, and cuts global load instructions by 4×.
+   - **Kernel 10, warptiling:** adds a level between the block tile and the thread tile, so that the 32 threads of a warp compute one contiguous warp tile. Each warp's shared reads then hit distinct banks or broadcast (no conflicts), and register reuse improves. siboehm reaches 93.7% of cuBLAS with it.
+   - **Also:** kernel 9 autotunes BM, BN, BK, TM, TN for the specific GPU, and double buffering (loading the next tile into a second shared buffer while computing the current one) hides the global-load latency at the barriers, which matters most when only 1–2 blocks fit per SM.

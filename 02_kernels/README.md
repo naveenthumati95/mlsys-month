@@ -9,7 +9,7 @@ Everything CUDA runs on a T4 through [`colab.ipynb`](colab.ipynb): run the setup
 
 - `mlsys/cuda_ext.py`: builds a `.cu` file with `torch.utils.cpp_extension.load_inline` (`-O3`, only for the current GPU's architecture), reads registers and shared memory per kernel from the binary (`cuobjdump -res-usage`), and times kernels two ways: GPU time with CUDA events (`triton.testing.do_bench`, L2 flushed) and wall time per call.
 - `csrc/vec_add.cu` + `vec_add_bench.py`: 1-D vector add and 2-D row-bias add → `results/vec_add.csv`.
-- `csrc/sgemm.cu` + `sgemm_bench.py`: SGEMM kernel 1 (naive), kernel 2 (coalesced), kernel 3 (shared-memory tiles) vs cuBLAS → `results/sgemm.csv`, `results/sgemm.png`.
+- `csrc/sgemm.cu` + `sgemm_bench.py`: SGEMM kernel 1 (naive), kernel 2 (coalesced), kernel 3 (shared-memory tiles) vs cuBLAS → `results/sgemm.csv`, `results/sgemm.png`. Extra: kernel 4 (1-D register blocking) and kernel 5 (2-D register blocking) → `results/sgemm_k45.csv`, `results/sgemm_k45.png`. The bench prints registers, shared memory and blocks per SM for every kernel.
 - `softmax_triton.py`: row softmax as one fused Triton kernel vs naive PyTorch ops, `torch.softmax` and `torch.compile` → `results/softmax.csv`, `results/softmax.png`.
 
 ## Results (Tesla T4, Colab)
@@ -57,6 +57,24 @@ Only the thread → element mapping differs between kernels 1 and 2. Kernel 1's 
 
 Kernel 3: 42 registers/thread, 8 KB shared memory/block, 1 block/SM. Each block copies 32 × 32 tiles of A and B into shared memory and reuses each element 32 times, raising global arithmetic intensity from 0.25 to 8 FLOP/byte. Its new limits are shared-memory throughput (two shared reads per FMA cap it at ~1.8 TFLOP/s on the T4) and the global-load latency exposed at each tile barrier, which is why it slows slightly as n grows. This session ran ~10% slower than Dec 16 (cuBLAS 3,749 vs 4,179 at 4096): compare ratios within a session.
 
+### Extra: SGEMM kernels 4–5 (register blocking) vs kernels 1–3 and cuBLAS (fp32, square, Dec 18, one session)
+![SGEMM kernels 1-5 GFLOP/s vs size](results/sgemm_k45.png)
+
+| n | cuBLAS | k1 (naive) | k2 (coalesced) | k3 (smem tiles) | k4 (1-D blocktiling) | k5 (2-D blocktiling) | k5 % of cuBLAS |
+|---|---|---|---|---|---|---|---|
+| 1024 | 3,042 | 61.1 | 671 | 970 | 1,928 | 2,578 | 84.7% |
+| 2048 | 4,589 | 61.7 | 592 | 915 | 1,854 | 2,720 | 59.3% |
+| 4096 | 4,151 | 62.0 | 569 | 884 | 1,750 | **2,633** | **63.4%** |
+
+At 4096: kernel 4 is 1.98× kernel 3, kernel 5 is 1.50× kernel 4, and kernel 5 is **42× kernel 1 and 3.0× kernel 3**.
+
+| | tile (BM × BN, BK) | threads/block | outputs/thread | registers | shared memory | blocks/SM |
+|---|---|---|---|---|---|---|
+| kernel 4 | 64 × 64, 8 | 512 | 8 (column strip) | 66 | 4 KB | 1 (registers) |
+| kernel 5 | 128 × 128, 8 | 256 | 8 × 8 | 110 | 8 KB | 2 (registers) |
+
+Each thread keeps several outputs in registers, so a value read from shared memory feeds several FMAs: kernel 4 needs 9 shared accesses per 8 warp-FMAs and kernel 5 48 per 64, against 2 per warp-FMA for kernel 3. Global arithmetic intensity rises from 8 (k3) to 16 (k4) and 32 FLOP/byte (k5), above the T4's ridge point. Both kernels run at 55% of their shared-memory ceilings (3.2 and 4.8 TFLOP/s). Kernel 5's ceiling is set by 2-way (As) and 4-way (Bs) bank conflicts in its inner loop. Kernel 4 stays at one block per SM because of its 66 registers, so its barrier waits are exposed and it slows as n grows, like kernel 3. Kernel 5 fits two blocks per SM and is flat across sizes.
+
 ## Gotchas
 - Kernel launches are asynchronous: time with CUDA events or a synchronized wall-clock window, never `time.time()` around a single call.
 - The first `load_inline` build in a fresh Colab session takes 1–3 minutes; later runs reuse the cached build until the `.cu` file changes.
@@ -65,3 +83,4 @@ Kernel 3: 42 registers/thread, 8 KB shared memory/block, 1 block/SM. Each block 
 - `do_bench` flushes L2 before each call, so its GPU time is a cold-DRAM number. A back-to-back wall-clock loop over arrays that fit in the T4's 4 MB L2 (N = 2¹⁸: 3.1 MB) runs from a warm cache and can come out *faster* than the GPU time (11.3 vs 16.7 µs). Use the L2-flushed number for bandwidth.
 - The Colab T4 is power-capped at 70 W: a long run of big kernels can lower the clock. cuBLAS reached 4.73 TFLOP/s at n = 2048 but 4.18 at n = 4096 in the same session.
 - Register counts depend on the compiler: nvcc gave 52 registers/thread for the naive SGEMM. With 1024-thread blocks, more than 64 registers/thread would make the launch fail.
+- Unrolling costs registers: nvcc most likely unrolls kernel 4's inner loops and preloads shared-memory values, giving 66 registers/thread instead of the ~40 the code suggests. With 512-thread blocks that drops it from 2 blocks/SM to 1 (registers are allocated per warp in chunks of 256). Read the `[ptxas]` line before reasoning about occupancy.
