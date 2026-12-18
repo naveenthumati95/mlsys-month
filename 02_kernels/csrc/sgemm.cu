@@ -148,28 +148,42 @@ __global__ void sgemm_k4_blocktile1d(const float* A, const float* B, float* C, i
 
     // TODO(you): the outputs this thread owns. threadCol = its column in the C tile (0 .. BN - 1) and
     // threadRow = which strip of TM rows (0 .. BM / TM - 1), with consecutive tid → consecutive threadCol.
-    int threadCol = 0;
-    int threadRow = 0;
+    int threadCol = tid % BN;
+    int threadRow = tid / BN;
     // TODO(you): the element of each tile this thread loads, with consecutive tid → consecutive columns.
     // As is BM x BK: innerColA in 0 .. BK - 1 and innerRowA in 0 .. BM - 1.
     // Bs is BK x BN: innerColB in 0 .. BN - 1 and innerRowB in 0 .. BK - 1.
-    int innerRowA = 0, innerColA = 0;
-    int innerRowB = 0, innerColB = 0;
+    int innerRowA = tid / BK, innerColA = tid % BK;
+    int innerRowB = tid / BN, innerColB = tid % BN;
 
     float acc[TM] = {0.0f};  // this thread's TM outputs, in registers
 
     for (int t = 0; t < K; t += BK) {  // t = first k index covered by this tile
         // TODO(you): As(innerRowA, innerColA) = element (cRow + innerRowA, t + innerColA) of A, or 0.0f outside A.
+        As[innerRowA * BK + innerColA] =
+            (cRow + innerRowA < M && t + innerColA < K) ? A[(cRow + innerRowA) * K + t + innerColA] : 0.0f;
         // TODO(you): Bs(innerRowB, innerColB) = element (t + innerRowB, cCol + innerColB) of B, or 0.0f outside B.
+        Bs[innerRowB * BN + innerColB] =
+            (t + innerRowB < K && cCol + innerColB < N) ? B[(t + innerRowB) * N + cCol + innerColB] : 0.0f;
         // TODO(you): barrier, so both tiles are complete before anyone reads them.
+        __syncthreads();
         for (int dotIdx = 0; dotIdx < BK; ++dotIdx) {
             // TODO(you): read Bs(dotIdx, threadCol) into a register once; then for i = 0 .. TM - 1 add
             // As(threadRow * TM + i, dotIdx) times that register into acc[i].
+            float tmpB = Bs[dotIdx * BN + threadCol];
+            for (int i = 0; i < TM; ++i) {
+                acc[i] += As[(threadRow * TM + i) * BK + dotIdx] * tmpB;
+            }
         }
         // TODO(you): barrier, so nobody overwrites As/Bs with the next tile while others still read them.
+        __syncthreads();
     }
     // TODO(you): for i = 0 .. TM - 1, write acc[i] to C at (cRow + threadRow * TM + i, cCol + threadCol),
     // skipping elements outside C.
+    for (int i = 0; i < TM; ++i) {
+        int row = cRow + threadRow * TM + i, col = cCol + threadCol;
+        if (row < M && col < N) C[row * N + col] = acc[i];
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -196,16 +210,16 @@ __global__ void sgemm_k5_blocktile2d(const float* A, const float* B, float* C, i
 
     // TODO(you): the TM x TN block this thread owns: threadCol in 0 .. BN / TN - 1 and threadRow in
     // 0 .. BM / TM - 1, with consecutive tid → consecutive threadCol.
-    int threadCol = 0;
-    int threadRow = 0;
+    int threadCol = tid % (BN / TN);
+    int threadRow = tid / (BN / TN);
     // All THREADS threads together fill strideA full rows of As (and strideB full rows of Bs) per load step.
     constexpr int strideA = THREADS / BK;  // 32 rows of As per step → 4 steps to fill BM = 128 rows
     constexpr int strideB = THREADS / BN;  // 2 rows of Bs per step → 4 steps to fill BK = 8 rows
     // TODO(you): the element this thread loads in the FIRST load step of each tile, with consecutive tid →
     // consecutive columns. As: innerColA in 0 .. BK - 1, innerRowA in 0 .. strideA - 1.
     // Bs: innerColB in 0 .. BN - 1, innerRowB in 0 .. strideB - 1.
-    int innerRowA = 0, innerColA = 0;
-    int innerRowB = 0, innerColB = 0;
+    int innerRowA = tid / BK, innerColA = tid % BK;
+    int innerRowB = tid / BN, innerColB = tid % BN;
 
     float acc[TM * TN] = {0.0f};  // this thread's 64 outputs, in registers
     float regM[TM];               // TM values of one column of As
@@ -215,21 +229,40 @@ __global__ void sgemm_k5_blocktile2d(const float* A, const float* B, float* C, i
         for (int off = 0; off < BM; off += strideA) {
             // TODO(you): As(innerRowA + off, innerColA) = element (cRow + innerRowA + off, t + innerColA) of A,
             // or 0.0f outside A.
+            int r = cRow + innerRowA + off, c = t + innerColA;
+            As[(innerRowA + off) * BK + innerColA] = (r < M && c < K) ? A[r * K + c] : 0.0f;
         }
         for (int off = 0; off < BK; off += strideB) {
             // TODO(you): Bs(innerRowB + off, innerColB) = element (t + innerRowB + off, cCol + innerColB) of B,
             // or 0.0f outside B.
+            int r = t + innerRowB + off, c = cCol + innerColB;
+            Bs[(innerRowB + off) * BN + innerColB] = (r < K && c < N) ? B[r * N + c] : 0.0f;
         }
         // TODO(you): barrier.
+        __syncthreads();
         for (int dotIdx = 0; dotIdx < BK; ++dotIdx) {
             // TODO(you): regM[i] = As(threadRow * TM + i, dotIdx) for i = 0 .. TM - 1, and
             // regN[j] = Bs(dotIdx, threadCol * TN + j) for j = 0 .. TN - 1.
+            for (int i = 0; i < TM; ++i) regM[i] = As[(threadRow * TM + i) * BK + dotIdx];
+            for (int j = 0; j < TN; ++j) regN[j] = Bs[dotIdx * BN + threadCol * TN + j];
             // TODO(you): acc[i * TN + j] += regM[i] * regN[j] for every i, j (TM x TN FMAs, no shared reads).
+            for (int i = 0; i < TM; ++i) {
+                for (int j = 0; j < TN; ++j) {
+                    acc[i * TN + j] += regM[i] * regN[j];
+                }
+            }
         }
         // TODO(you): barrier.
+        __syncthreads();
     }
     // TODO(you): write acc[i * TN + j] to C at (cRow + threadRow * TM + i, cCol + threadCol * TN + j) for
     // every i, j, skipping elements outside C.
+    for (int i = 0; i < TM; ++i) {
+        for (int j = 0; j < TN; ++j) {
+            int row = cRow + threadRow * TM + i, col = cCol + threadCol * TN + j;
+            if (row < M && col < N) C[row * N + col] = acc[i * TN + j];
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
