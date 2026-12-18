@@ -5,10 +5,13 @@ Run from mlsys-month/ on a CUDA GPU (Colab T4):
   python 02_kernels/sgemm_bench.py                         # kernels 1,2 + cuBLAS at 1024, 2048, 4096
   python 02_kernels/sgemm_bench.py --only correct          # build + registers + correctness only
   python 02_kernels/sgemm_bench.py --kernels 1,2,3 --plot   # Day 3: all kernels + results/sgemm.png
+  python 02_kernels/sgemm_bench.py --kernels 1,2,3,4,5 --csv 02_kernels/results/sgemm_k45.csv \
+      --plot 02_kernels/results/sgemm_k45.png               # extra: register-blocked kernels 4-5 too
 
 FLOPs = 2·M·N·K (one multiply + one add per term of each dot product). GFLOP/s = FLOPs / GPU time.
 GPU time: CUDA events, L2 flushed before each call, median (mlsys/cuda_ext.py). Every row goes to
-results/sgemm.csv with the kernel's registers per thread and static shared memory per block.
+results/sgemm.csv with the kernel's registers per thread and static shared memory per block. The [ptxas]
+lines also print the resulting blocks per SM (occupancy), computed from the GPU's per-SM limits.
 On the T4 there is no TF32, so torch.mm in fp32 runs true fp32 FMAs: a fair baseline.
 """
 import argparse
@@ -20,7 +23,33 @@ from mlsys.cuda_ext import PEAK_FP32, bench_gpu_us, gflops, load_cuda, resource_
 from mlsys.perf import append_csv, run_info
 
 CU = "02_kernels/csrc/sgemm.cu"
-KERNEL_NAMES = {1: "sgemm_k1_naive", 2: "sgemm_k2_coalesced", 3: "sgemm_k3_smem"}
+KERNEL_NAMES = {1: "sgemm_k1_naive", 2: "sgemm_k2_coalesced", 3: "sgemm_k3_smem",
+                4: "sgemm_k4_blocktile1d", 5: "sgemm_k5_blocktile2d"}
+THREADS = {1: 1024, 2: 1024, 3: 1024, 4: 512, 5: 256}  # threads per block, as launched in sgemm.cu
+MAX_BLOCKS_PER_SM = {(7, 5): 16, (8, 0): 32, (8, 6): 16, (8, 9): 24, (9, 0): 32}
+
+
+def occupancy(threads: int, regs: int, smem: int) -> tuple[int, int, str]:
+    """
+    Resident blocks per SM for a kernel, and which limit binds: threads, registers, shared memory or blocks.
+    Registers are allocated per warp in chunks of 256 (so regs/thread is effectively rounded up to a
+    multiple of 8). Returns (blocks per SM, resident warps per SM, binding limit).
+    """
+    props = torch.cuda.get_device_properties(0)
+    cc = (props.major, props.minor)
+    max_threads = getattr(props, "max_threads_per_multi_processor", 1024)
+    max_regs = getattr(props, "regs_per_multiprocessor", 65536)
+    max_smem = getattr(props, "shared_memory_per_multiprocessor", 65536)
+    regs_per_warp = -(-regs * 32 // 256) * 256
+    warps = threads // 32
+    limits = {
+        "threads": max_threads // threads,
+        "registers": (max_regs // regs_per_warp) // warps if regs else 99,
+        "shared memory": max_smem // smem if smem else 99,
+        "blocks": MAX_BLOCKS_PER_SM.get(cc, 16),
+    }
+    binding = min(limits, key=limits.get)
+    return limits[binding], limits[binding] * warps, binding
 
 
 def correctness(ext, kernels) -> bool:
@@ -30,8 +59,13 @@ def correctness(ext, kernels) -> bool:
         A = torch.randn(M, K, device="cuda")
         B = torch.randn(K, N, device="cuda")
         ref = A @ B
+        # Keep every output of this shape alive until the next shape: C comes from torch::empty, and the
+        # caching allocator could otherwise hand a kernel the freed buffer that still holds an earlier
+        # kernel's correct result, so a kernel that writes nothing would pass.
+        outs = []
         for k in kernels:
             out = ext.sgemm(A, B, k)
+            outs.append(out)
             err = (out - ref).abs().max().item()
             good = torch.allclose(out, ref, rtol=1e-3, atol=1e-3)
             ok &= good
@@ -59,8 +93,12 @@ def main():
     usage = resource_usage(ext)
     for k in kernels:
         u = usage.get(KERNEL_NAMES[k], {})
-        print(f"[ptxas] kernel {k} ({KERNEL_NAMES[k]}): {u.get('regs', '?')} registers/thread, "
-              f"{u.get('smem', '?')} B static shared memory/block")
+        line = (f"[ptxas] kernel {k} ({KERNEL_NAMES[k]}): {THREADS[k]} threads/block, "
+                f"{u.get('regs', '?')} registers/thread, {u.get('smem', '?')} B static shared memory/block")
+        if u:
+            blocks, warps, binding = occupancy(THREADS[k], u["regs"], u["smem"])
+            line += f" → {blocks} block(s)/SM = {warps} warps (limited by {binding})"
+        print(line)
     info = run_info("cuda")
     peak = PEAK_FP32.get(info["device"])
     if not correctness(ext, kernels):

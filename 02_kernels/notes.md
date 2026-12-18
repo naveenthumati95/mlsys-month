@@ -171,3 +171,43 @@ Baselines in `softmax_triton.py`: **naive** = max, subtract, exp, sum, divide as
    -
 4. How to change the kernel if a row were too long to fit on-chip (connect it to Week 1's online softmax).
    -
+
+## Extra (optional): register blocking → SGEMM 4 (1-D blocktiling) and 5 (2-D blocktiling)
+
+Not part of the Week 2 plan. Reading: siboehm, kernel 4 and kernel 5 sections (https://siboehm.com/articles/22/CUDA-MMM). Code: `csrc/sgemm.cu` (section EXTRA), run with cells X-a → X-c of `colab.ipynb`; results in `results/sgemm_k45.csv` and `results/sgemm_k45.png`.
+
+| | kernel 3 | kernel 4 | kernel 5 |
+|---|---|---|---|
+| C tile per block (BM x BN), BK | 32 x 32, 32 | 64 x 64, 8 | 128 x 128, 8 |
+| threads per block | 1024 | 512 | 256 |
+| outputs per thread | 1 | TM = 8 (a column strip) | TM x TN = 8 x 8 |
+| shared memory per block | 8 KB | 4 KB | 8 KB |
+
+### Predictions (before running anything)
+1. **Shared-memory ceiling for kernels 4 and 5.** Day 3 check 4 gives the shared-memory reads per FMA for each kernel. Turn each into a TFLOP/s ceiling the way Day 3 Predict 2 did for kernel 3 (1.79 TFLOP/s: ~1 shared access per cycle per SM, 40 SMs, ~1.4 GHz). Count per warp, not per thread: for each `dotIdx`, how many shared-memory accesses does one warp make (watch for broadcasts), and how many FMAs does it do? Compare each ceiling with the FMA ceiling (7.2 TFLOP/s) and say which one binds.
+   -
+2. **Global arithmetic intensity of kernels 4 and 5.** Bytes one block loads from global memory per K-step and FLOPs it does in that step (as Day 3 Predict 1 did for kernel 3, 8 FLOP/byte). Is either kernel now above the T4's ridge point (~25 FLOP/byte)?
+   -
+3. **Registers and occupancy.** Kernel 5 keeps 64 accumulators plus regM and regN per thread. Guess the registers per thread for kernels 4 and 5, and from that the blocks per SM and resident warps on the T4 (65,536 registers, 1,024 threads per SM). Will the lower occupancy hurt, given what each warp now does between barriers?
+   -
+4. **GFLOP/s at 4096 for kernels 4 and 5**, as a % of cuBLAS and as a multiple of kernel 3 (834 on Dec 17). Cross-check with the ratios in siboehm's table.
+   -
+
+### Measured (Colab T4, one session)
+| quantity | predicted | measured |
+|---|---|---|
+| kernel 4 GFLOP/s @ 4096 (% of cuBLAS) | | |
+| kernel 5 GFLOP/s @ 4096 (% of cuBLAS) | | |
+| kernel 4 / kernel 3, kernel 5 / kernel 4 | | |
+| registers/thread and blocks/SM (k4, k5) | | |
+| kernels 1-3 and cuBLAS @ 4096 (same session) | — | |
+
+Plot: `results/sgemm_k45.png`.
+
+### Understanding checks
+1. Why kernel 5 is faster than kernel 4, in shared-memory accesses per FMA and in global bytes per FLOP.
+   -
+2. Bank conflicts in kernel 5's inner loop: for one warp (tid 0 … 31), which `threadRow` and `threadCol` values does it have, and how many distinct shared-memory words does it read for `regM` and for `regN` at one `dotIdx`?
+   -
+3. What is still between kernel 5 and cuBLAS? Name two of the steps in siboehm's kernels 6–10 and the cost each one removes.
+   -
