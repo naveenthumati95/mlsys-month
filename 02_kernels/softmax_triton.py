@@ -37,14 +37,16 @@ def softmax_kernel(out_ptr, in_ptr, in_row_stride, out_row_stride, n_cols, BLOCK
 
     offs = tl.arange(0, BLOCK_SIZE)          # column offsets 0 .. BLOCK_SIZE-1 within the row
     # TODO(you): mask that is True for the offsets that are real columns of the row.
-    mask = offs < 0
+    mask = offs < n_cols
     # TODO(you): masked load of the row (tl.load with mask= and other=); masked-out lanes get -inf.
-    x = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    x = tl.load(row_in + offs, mask=mask, other=-float('inf'))
     # TODO(you): numerically stable softmax of x: subtract the row max (tl.max), exp (tl.exp),
     # sum (tl.sum), divide.
-    y = x
+    x = x - tl.max(x, axis=0)
+    num = tl.exp(x)
+    y = num / tl.sum(num, axis=0)
     # TODO(you): masked store of y to row_out + offs (the mask above).
-    tl.store(row_out + offs, y, mask=offs < 0)
+    tl.store(row_out + offs, y, mask=mask)
 
 
 def softmax_triton(x: torch.Tensor) -> torch.Tensor:

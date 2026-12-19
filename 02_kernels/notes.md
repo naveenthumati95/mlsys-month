@@ -148,19 +148,30 @@ Baselines in `softmax_triton.py`: **naive** = max, subtract, exp, sum, divide as
 
 ### Predictions (before running anything)
 1. **Bytes moved for a (4096, N) fp32 tensor.** Kernels in the naive version and the DRAM bytes each reads and writes (in units of M·N·4 B; the (M, 1) row vectors are tiny); total vs the fused kernel's 2·M·N·4 B; predicted fused speedup over naive at N = 1024:
-   -
+   - eager softmax moves 16M(2*N + 1) bytes.
+   - fused kernel moves 8MN bytes.
+   - at N=1024, speedup = 16M(2N + 1) / 8MN = 2(2N + 1) / N = 4x
+   - Per-kernel breakdown behind that count (units of MN·4 B; each (M, 1) row vector adds only 4M B): **max** reads 1, writes ≈ 0; **subtract** reads 1, writes 1; **exp** reads 1, writes 1; **sum** reads 1, writes ≈ 0; **divide** reads 1, writes 1. That is 5 full reads + 3 full writes = 8·MN·4 = 32MN B, plus 4 small row-vector transfers = 16M B, which is exactly 16M(2N + 1).
+   - From bytes to time: at N = 1024 the tensor is 16 MB, so every naive op moves 16–32 MB and takes roughly 60–130 µs of DRAM time, while a launch costs only ~5–10 µs. So all five naive kernels are memory-bound, like the fused one, and the time ratio should be close to the byte ratio: **≈ 4× (range 3.5–4.5×)**. It can land slightly above 4× because the two reductions (max, sum) usually run a little below the bandwidth that an elementwise op reaches.
 2. **GB/s vs N from 256 to 16384** for triton, naive, torch, compiled: where the fused kernel's advantage shrinks or the kernel slows down, and why (where does a whole row live during the computation?):
-   -
+   - **Ceiling.** Day 1's vector add reached 259 GB/s (81% of 320). A softmax that reads x once and writes y once can't do better than that, so ~250 GB/s is the realistic top of the plot for every line.
+   - **triton: about flat at ~240–260 GB/s from N = 1024 to 8192.** In this range the kernel is pure DRAM streaming: each row is read once, everything else happens in registers, and the result is written once.
+   - **triton, small N (256–512): a bit lower, ~210 GB/s at 256 and ~230 at 512.** At N = 256 the kernel moves 2·4096·256·4 = 8 MB, which takes ~32 µs at 250 GB/s; adding the fixed ~5 µs launch cost gives 32 / 37 ≈ 86% of the ceiling. At N = 512 it moves 16 MB (~64 µs), so the launch is only ~7% and the dip almost disappears. (Latency hiding is not the problem here: 8 small programs per SM keep ~8 KB in flight, more than the ~4 KB per SM that Little's law needs.)
+   - **triton, N = 16384: a small dip, ~10–20%.** This is where "where does the row live?" matters. The whole row lives in **registers**: a 64 KB row over 16 warps (512 threads) is 32 floats per thread for x alone, plus the temporaries (x − max, exp). At roughly 100 registers per thread, one program uses 512 × 100 ≈ 51K of the SM's 64K registers, so only **1 program fits per SM**. That program runs its phases one after another: load the row, reduce, exp, reduce, divide, store. While it is reducing there are no loads in flight, and no second program is there to overlap its own loads with that compute, so DRAM sits idle for part of the time. (At N = 8192, 16 floats per thread, two programs fit per SM and cover for each other, which is why the dip shows up only at 16384.) Just past 16384 (not in this sweep), the row no longer fits in registers and spills to local memory, which lives in DRAM. That is the real cliff, and the fix is the online softmax (understanding check 4).
+   - **naive: ~4× below triton across the range, ~55–65 GB/s effective.** Each of its 5 kernels streams the full tensor through DRAM, whatever N is. At N = 256 two effects pull in opposite directions, so treat that point as uncertain. The 4 MB tensor is about the size of the T4's 4 MB L2, so some of naive's re-reads may hit in L2, which helps it. But it also pays 5 launches instead of 1, which hurts it.
+   - **torch.softmax: about equal to triton up to ~8192, then a dip at 16384 (~20–30% below triton).** Up to N = 1024, PyTorch uses a kernel that holds the row in registers, one warp per row, which is the same idea as yours. For longer rows it uses one block per row and stages the row in shared memory, so it still reads DRAM only once. At N = 16384 the 64 KB row no longer fits in the 48 KB default shared memory per block. It then falls back to a kernel that reads the row from global memory 2–3 times (once for max, once for sum, once for the output). Most of those re-reads hit L2, so the dip is moderate, not 2–3×. (Medium confidence: this depends on PyTorch's internal dispatch thresholds.)
+   - **compiled: matches triton for short rows, falls ~15–30% behind for N ≥ 2048.** For short rows, Inductor generates a "persistent reduction": the whole row is held in registers, essentially your kernel. For long rows it switches to a looped reduction that walks the row in chunks. One pass computes max and sum (online), and a second pass re-reads the row to write the output. That is 2 reads + 1 write instead of 1 + 1, which is 1.5× the bytes if both reads come from DRAM. The second read partly hits L2, so expect a loss of less than 33%.
+   - **Where the fused advantage shrinks:** against naive, only at the very small end (N = 256, if L2 helps naive). Against torch and compiled, there is no advantage at all for short rows (all three are one-read-one-write kernels at the bandwidth ceiling). triton should only pull ahead for long rows, where the other two stop holding the row on-chip and go back to DRAM/L2 for it.
 3. **Will `torch.compile` beat, match or lose to your kernel?** One sentence:
-   -
+   - It should **match** my kernel within ~5% for N ≤ 1024, because Inductor generates essentially the same register-resident Triton kernel, and **lose by ~15–30%** for N ≥ 2048, because it switches to a looped reduction that reads each row twice.
 
 ### Measured (Colab T4, one session)
 | quantity | predicted | measured |
 |---|---|---|
-| triton GB/s @ N = 1024 (% of 320) | | |
-| triton / naive speedup @ N = 1024 | | |
-| torch.softmax and compiled GB/s @ N = 1024 | | |
-| where triton slows down (N) | | |
+| triton GB/s @ N = 1024 (% of 320) | ~250 (≈ 78%) | |
+| triton / naive speedup @ N = 1024 | ≈ 4× (3.5–4.5×) | |
+| torch.softmax and compiled GB/s @ N = 1024 | both ~240–250 (≈ triton) | |
+| where triton slows down (N) | a little at N = 256 (launch overhead, ~86%) and a small dip at 16384 (row in registers → 1 program per SM, no overlap of load and compute) | |
 
 ### Understanding checks (closed book first)
 1. Three things you did *not* write in Triton that you wrote by hand in CUDA on Days 1–3, and two decisions Triton still left to you.
