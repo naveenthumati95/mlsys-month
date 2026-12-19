@@ -75,6 +75,23 @@ At 4096: kernel 4 is 1.98× kernel 3, kernel 5 is 1.50× kernel 4, and kernel 5 
 
 Each thread keeps several outputs in registers, so a value read from shared memory feeds several FMAs: kernel 4 needs 9 shared accesses per 8 warp-FMAs and kernel 5 48 per 64, against 2 per warp-FMA for kernel 3. Global arithmetic intensity rises from 8 (k3) to 16 (k4) and 32 FLOP/byte (k5), above the T4's ridge point. Both kernels run at 55% of their shared-memory ceilings (3.2 and 4.8 TFLOP/s). Kernel 5's ceiling is set by 2-way (As) and 4-way (Bs) bank conflicts in its inner loop. Kernel 4 stays at one block per SM because of its 66 registers, so its barrier waits are exposed and it slows as n grows, like kernel 3. Kernel 5 fits two blocks per SM and is flat across sizes.
 
+### Fused softmax in Triton vs PyTorch (fp32, M = 4096 rows, Dec 19, one session)
+![Row softmax GB/s vs N](results/softmax.png)
+
+Effective GB/s = 2·M·N·4 bytes (read x once, write y once) ÷ GPU time (CUDA events, L2 flushed, median). **naive** = max, subtract, exp, sum, divide as five PyTorch ops; **torch** = `torch.softmax`; **compiled** = `torch.compile(naive)`.
+
+| N | triton | naive | torch | compiled | triton / naive (time) |
+|---|---|---|---|---|---|
+| 256 | 175 | 42.7 | 209 | 191 | 4.1× |
+| 512 | 228 | 49.6 | 216 | 221 | 4.6× |
+| 1024 | 227 | 57.7 | 213 | 227 | **3.9×** |
+| 2048 | 229 | 59.2 | 213 | 230 | 3.9× |
+| 4096 | 232 | 60.0 | 242 | 233 | 3.9× |
+| 8192 | 230 | 60.9 | 236 | 227 | 3.8× |
+| 16384 | 229 | 61.2 | **168** | 229 | 3.7× |
+
+The fused kernel loads each row once into registers, does max, exp, sum and divide there, and writes once: 8MN bytes. The naive version runs five kernels that each read the full tensor and three that write it: 32MN + 16M bytes, so it is ~4× slower at every size. The Triton kernel stays at ~230 GB/s (72% of 320) up to N = 16384. `torch.compile` generates an equally good kernel. `torch.softmax` falls 27% behind at N = 16384, where a 64 KB row no longer fits in shared memory and its kernel reads the row more than once.
+
 ## Gotchas
 - Kernel launches are asynchronous: time with CUDA events or a synchronized wall-clock window, never `time.time()` around a single call.
 - The first `load_inline` build in a fresh Colab session takes 1–3 minutes; later runs reuse the cached build until the `.cu` file changes.
@@ -84,3 +101,4 @@ Each thread keeps several outputs in registers, so a value read from shared memo
 - The Colab T4 is power-capped at 70 W: a long run of big kernels can lower the clock. cuBLAS reached 4.73 TFLOP/s at n = 2048 but 4.18 at n = 4096 in the same session.
 - Register counts depend on the compiler: nvcc gave 52 registers/thread for the naive SGEMM. With 1024-thread blocks, more than 64 registers/thread would make the launch fail.
 - Unrolling costs registers: nvcc most likely unrolls kernel 4's inner loops and preloads shared-memory values, giving 66 registers/thread instead of the ~40 the code suggests. With 512-thread blocks that drops it from 2 blocks/SM to 1 (registers are allocated per warp in chunks of 256). Read the `[ptxas]` line before reasoning about occupancy.
+- Triton launches cost more CPU time than PyTorch's built-in ops (~11 µs vs ~4 µs here). For kernels that run only a few tens of µs (softmax at N = 256: 48 µs), that overhead shows up in the event-timed GPU time and lowers the measured bandwidth.

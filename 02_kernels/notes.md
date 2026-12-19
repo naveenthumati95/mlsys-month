@@ -165,23 +165,52 @@ Baselines in `softmax_triton.py`: **naive** = max, subtract, exp, sum, divide as
 3. **Will `torch.compile` beat, match or lose to your kernel?** One sentence:
    - It should **match** my kernel within ~5% for N ≤ 1024, because Inductor generates essentially the same register-resident Triton kernel, and **lose by ~15–30%** for N ≥ 2048, because it switches to a looped reduction that reads each row twice.
 
-### Measured (Colab T4, one session)
+### Measured (Colab T4, one session, Dec 19, commit 75380e0)
 | quantity | predicted | measured |
 |---|---|---|
-| triton GB/s @ N = 1024 (% of 320) | ~250 (≈ 78%) | |
-| triton / naive speedup @ N = 1024 | ≈ 4× (3.5–4.5×) | |
-| torch.softmax and compiled GB/s @ N = 1024 | both ~240–250 (≈ triton) | |
-| where triton slows down (N) | a little at N = 256 (launch overhead, ~86%) and a small dip at 16384 (row in registers → 1 program per SM, no overlap of load and compute) | |
+| triton GB/s @ N = 1024 (% of 320) | ~250 (≈ 78%) | **227 (71%)**; flat at 227–232 from N = 512 to 16384 |
+| triton / naive speedup @ N = 1024 | ≈ 4× (3.5–4.5×) | **3.94×** (582 vs 148 µs); 4.1× at 256, 3.7× at 16384 |
+| torch.softmax and compiled GB/s @ N = 1024 | both ~240–250 (≈ triton) | torch **213**, compiled **227** |
+| where triton slows down (N) | a little at N = 256 (launch overhead, ~86%) and a small dip at 16384 (row in registers → 1 program per SM, no overlap of load and compute) | **only at N = 256: 175 GB/s (76% of its plateau). No dip at 16384 (229).** |
+| torch.softmax @ 16384 | ~20–30% below triton | **168 GB/s, 27% below triton** |
+| compiled @ N ≥ 2048 | ~15–30% below triton | **equal to triton (227–233) all the way to 16384** |
 
-### Understanding checks (closed book first)
-1. Three things you did *not* write in Triton that you wrote by hand in CUDA on Days 1–3, and two decisions Triton still left to you.
-   -
-2. Why the masked-out entries must be −∞ and not 0.
-   -
-3. The shape of the N-sweep plot, using the byte count from Predict 1.
-   -
-4. How to change the kernel if a row were too long to fit on-chip (connect it to Week 1's online softmax).
-   -
+Correctness (D4-a): PASS for all shapes, including non-powers of 2 and the large-input stability test. Plot: `results/softmax.png`.
+
+**Where the predictions held and where they didn't.**
+- **The byte count held almost exactly.** The fused kernel is 3.94× faster than naive at N = 1024, and 3.7–4.6× across the whole sweep (4.6× at N = 512, where naive is still partly launch-bound). Naive's effective bandwidth sits at ~60 GB/s, a quarter of triton's ~230. Every naive kernel streams at about the same real bandwidth as the fused one, so time is simply proportional to bytes moved: 8 units vs 2.
+- **The absolute level was ~9% below the prediction (227 vs ~250).** Two possible reasons, which this session can't separate. First, Colab T4 sessions drift by up to 13%, and the 259 GB/s reference came from a different session (Dec 16). Second, unlike vector add, each softmax program has a short compute phase (two reductions across 128–512 threads) between its load and its store. That compute phase leaves DRAM unused for a moment. A same-session vector-add run would settle it.
+- **No dip at 16384: that prediction was wrong.** My estimate of the compute phase's cost was too high. Loading one 64 KB row at an SM's share of the bandwidth (~230 GB/s ÷ 40 SMs ≈ 5.8 GB/s) takes ~11 µs, while the two reductions over 512 threads take on the order of 1 µs. So even if only one program fits per SM, DRAM idles for a few percent of the time at most. My ~100 registers per thread was also probably an overestimate. A 64 KB row still fits in registers here; the cliff is further out, past this sweep.
+- **torch.softmax held: a 27% drop at N = 16384**, right in the predicted 20–30%. Its line also shows the different PyTorch kernels by row length: ~6% below triton at N = 1024–2048, ~4% above at 4096–8192 (where the row is staged in shared memory), then the drop at 16384, where a 64 KB row no longer fits in shared memory and the kernel re-reads it.
+- **torch.compile matched triton everywhere: that prediction was wrong.** I expected Inductor to switch to a looped reduction that reads each row twice for long rows. It either kept the whole row in registers (a "persistent reduction") for these fixed shapes, or its second read came entirely from cache. To see which, run it once with `TORCH_LOGS=output_code` and check whether the generated kernel has a loop over the row (`for roffset in range(...)`).
+- **Small N: Triton paid more launch overhead than predicted.** At N = 256 the kernel moves 8 MB, which should take ~36 µs at its plateau of ~230 GB/s. It took 48 µs, so ~11 µs went to launch, where torch.softmax spent ~4 µs (40 µs, 209 GB/s). The most likely reason is Triton's Python-side launcher (argument handling and a kernel-cache lookup on every call). `do_bench` times between CUDA events recorded around the call, so CPU launch time shows up when the kernel is this short. At N = 512 the kernel runs for 74 µs and the gap is gone.
+
+### Understanding checks
+1. **What Triton did for me, and what it left to me.** Three things I did not write that I wrote by hand in CUDA:
+   - **Per-thread index math.** In CUDA every thread computed its own element from `blockIdx`, `blockDim` and `threadIdx`. Here the program has one row index (`tl.program_id(0)`) and a vector of offsets (`tl.arange`), and Triton decides which thread holds which elements.
+   - **Coalesced, vectorized loads and stores.** Triton spreads the row across the 32 lanes of each warp so that one warp's load covers contiguous memory, and it uses wide vector loads.
+   - **Shared memory and barriers for the reductions.** `tl.max` and `tl.sum` across 128–512 threads need warp shuffles plus a pass through shared memory with `__syncthreads()` in between. In CUDA I would have written that tree reduction by hand. Triton generates it.
+   - Bounds checks are also simpler: a `mask=` on the load and store instead of an `if` in every thread.
+
+   Decisions Triton still left to me:
+   - **The grid and the work per program** (one program per row).
+   - **`BLOCK_SIZE`** (the next power of 2 ≥ N, which only works while a row fits on-chip).
+   - **`num_warps`.**
+   - **What to fuse.**
+   - **What value the masked lanes take.**
+2. **Why −∞ and not 0.** The padded lanes (columns N … BLOCK_SIZE − 1) take part in both reductions.
+   - **With −∞:** they can never be the max, and exp(−∞ − max) = 0, so they add nothing to the sum.
+   - **With 0, the sum is wrong:** each padded lane adds exp(0 − max) > 0 to the sum, so every real output is divided by too large a denominator and the row no longer sums to 1.
+   - **With 0, the max is wrong too:** if all real entries are negative, the max becomes 0 instead of the true row max. (Softmax doesn't depend on which constant you subtract, so this alone wouldn't change the result, but the sum error above already makes it wrong.)
+3. **The shape of the N-sweep plot.**
+   - **Triton:** for N ≥ 512 it is flat at ~230 GB/s, about 72% of 320. It is a pure streaming kernel, and its time is just 2·M·N·4 bytes ÷ bandwidth.
+   - **Naive:** flat at ~60 GB/s, a quarter of that, because it moves 32MN + 16M bytes (8 full passes) against the fused kernel's 8MN bytes (2 passes): (2N + 1)·2/N ≈ 4×. "Effective GB/s" divides both by the same 2·M·N·4, so moving 4× the bytes shows up as ¼ of the bandwidth.
+   - **Small N:** both lines dip, because the tensor is small (4 MB) and launch cost becomes a visible part of the time. Naive drops more (42.7 GB/s at 256), because it pays 5 launches.
+4. **A row too long to fit on-chip.** Process the row in chunks of BLOCK_SIZE inside the program, in two passes.
+   - **Pass 1** reads the chunks one by one and keeps a running max m and running sum ℓ, exactly as in Week 1's online softmax: m_new = max(m, max(chunk)), ℓ = ℓ·exp(m − m_new) + Σ exp(chunk − m_new).
+   - **Pass 2** reads the chunks again and writes exp(x − m) / ℓ.
+   - **Cost:** 2 reads + 1 write instead of 1 + 1, which is 1.5× the bytes, and the re-read may partly hit L2. In exchange there is no limit on N, because only one chunk is in registers at a time.
+   - **Alternative for very long rows and few rows:** split a row across several programs that each produce a partial (m, ℓ), then combine them in a second small kernel. That is the same rescaling trick FlashAttention uses across blocks.
 
 ## Extra (optional): register blocking → SGEMM 4 (1-D blocktiling) and 5 (2-D blocktiling)
 
