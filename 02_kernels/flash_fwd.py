@@ -53,14 +53,14 @@ def flash_attn_fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bo
 
         # TODO(you): the running statistics of this Q block, shapes (B, nh, bq, 1), (B, nh, bq, 1), (B, nh, bq, d):
         #   m = -inf everywhere (so the first K/V block always wins the max), l = 0, o = 0.
-        m = torch.zeros(B, nh, bq, 1, device=q.device, dtype=q.dtype)
+        m = torch.full((B, nh, bq, 1), float('-inf'), device=q.device, dtype=q.dtype)
         l = torch.zeros(B, nh, bq, 1, device=q.device, dtype=q.dtype)
         o = torch.zeros(B, nh, bq, d, device=q.device, dtype=q.dtype)
 
         # TODO(you): where the inner loop stops. Non-causal: after all T keys. Causal: query i may only see keys
         #   0..i, so no key at index >= q_end is ever needed. Stopping there is what skips the K/V blocks that
         #   are entirely in the future (about half the work).
-        kv_end = T
+        kv_end = q_end if causal else T
 
         for k_start in range(0, kv_end, block_k):    # INNER loop over K/V blocks
             k_end = min(k_start + block_k, kv_end)
@@ -71,18 +71,23 @@ def flash_attn_fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bo
             # TODO(you): the causal mask, only on tiles that cross the diagonal, i.e. tiles where some key index
             #   is larger than some query index (k_end - 1 > q_start). There, set s to -inf where k_idx > q_idx
             #   (broadcast q_idx[:, None] against k_idx[None, :]). Tiles fully in the past need no mask.
-            pass
+            if causal and k_end - 1 > q_start:
+                s = s.masked_fill(k_idx[None, :] > q_idx[:, None], float('-inf'))
 
             # TODO(you): the online-softmax update (your Week 1 online_softmax.py, now with (B, nh) in front):
             #   m_new = max(m, row max of s);  alpha = exp(m - m_new);  p = exp(s - m_new)
             #   l = alpha * l + row sum of p;  o = alpha * o + p @ vj;  m = m_new
-            p = torch.zeros_like(s)
-            o = o + p @ vj
+            m_new = torch.maximum(m, s.amax(dim=-1, keepdim=True))   # (B, nh, bq, 1)
+            alpha = torch.exp(m - m_new)                             # (B, nh, bq, 1)
+            p = torch.exp(s - m_new)                                 # (B, nh, bq, bk)
+            l = alpha * l + p.sum(dim=-1, keepdim=True)
+            o = alpha * o + p @ vj
+            m = m_new
 
         # TODO(you): normalize once, at the end, and store the logsumexp (the one number per row that the
         #   backward pass keeps):  out = o / l  and  lse = m + log(l)  (drop the last dim of size 1).
-        out[:, :, q_start:q_end] = o
-        lse[:, :, q_start:q_end] = m.squeeze(-1)
+        out[:, :, q_start:q_end] = o / l
+        lse[:, :, q_start:q_end] = (m + torch.log(l)).squeeze(-1)
 
     return out, lse
 
