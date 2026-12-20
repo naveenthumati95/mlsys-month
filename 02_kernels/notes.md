@@ -212,6 +212,48 @@ Correctness (D4-a): PASS for all shapes, including non-powers of 2 and the large
    - **Cost:** 2 reads + 1 write instead of 1 + 1, which is 1.5× the bytes, and the re-read may partly hit L2. In exchange there is no limit on N, because only one chunk is in registers at a time.
    - **Alternative for very long rows and few rows:** split a row across several programs that each produce a partial (m, ℓ), then combine them in a second small kernel. That is the same rescaling trick FlashAttention uses across blocks.
 
+## Day 5: FlashAttention in depth, FA1 → FA2 → tiled forward in PyTorch
+
+Code: `flash_fwd.py` (naive reference, SDPA, and `flash_attn_fwd`, the tiled forward in FA2 loop order: outer loop over Q blocks of 128 rows, inner loop over K/V blocks of 128, batched over B and heads), `tests/test_flash_fwd.py` (CPU). Setup for every prediction: **B = 1, nh = 12, d = 64, fp32, causal**, which is GPT-2 124M's attention shape. "Extra memory" = peak allocated during one forward minus what was allocated before it (q, k, v excluded, the output included).
+
+### Predictions (before running anything)
+1. **Peak memory.**
+   - **One (B, nh, T, T) score tensor** = 1 · 12 · T² · 4 bytes = **48·T² bytes**: 48 MiB at T = 1k, 192 MiB at 2k, 768 MiB at 4k, 3 GiB at 8k, 12 GiB at 16k. It grows 4× per doubling of T.
+   - **How many naive holds at once.** `(q @ kᵀ) * scale` creates the matmul result and then a scaled copy, so 2 are alive at that moment. `masked_fill` creates a new tensor while the old one is alive (2). `softmax` reads s and writes p (2). Plus the bool causal mask, T² bytes (1/48 of a score tensor). So the peak is about **2 score tensors ≈ 98·T² bytes: ~98 MiB at 1k, ~390 MiB at 2k, ~1.5 GiB at 4k, ~6.1 GiB at 8k.**
+   - **Where naive fails on the 15 GB T4: T = 16k.** It needs ~24.5 GiB (one score tensor alone is 12 GiB, so the second can't be allocated). 8k still fits.
+   - **Tiled.** The output O is (1, 12, T, 64) fp32 = 3 KiB · T (24 MiB at 8k), and the logsumexp is 48·T bytes (negligible). The per-block working set doesn't depend on T: a score tile is 12 · 128 · 128 · 4 = 768 KiB, and about 4–5 of them are alive at once (s, the scaled copy, the masked copy, s − m, p), plus the o accumulator (12 · 128 · 64 · 4 = 384 KiB) and a copy or two of it. That is ~4–5 MiB. **Total ≈ 3 KiB · T + ~5 MiB: ~8 MiB at 1k, ~11 at 2k, ~17 at 4k, ~29 at 8k, ~53 at 16k.** That is linear in T, so it doubles at most per doubling of T, and less at small T, where the constant part dominates.
+   - **Ratio at 8k:** ~6.1 GiB vs ~29 MiB, so **naive needs ~200× more**.
+   - **SDPA** (the memory-efficient kernel on a T4) never builds a score matrix either: ~output only, **~3 KiB · T (~24 MiB at 8k)**, a bit below tiled because it has no per-block PyTorch temporaries.
+2. **Speed at T = 4096, causal.**
+   - **Tiled: inner-loop iterations.** 4096 / 128 = 32 Q blocks. With causal skipping, Q block i visits only K/V blocks 0 … i, so there are 1 + 2 + … + 32 = **528 iterations** (non-causal would be 32² = 1,024).
+   - **Tiled: launches.** Each iteration runs ~16 small PyTorch ops: matmul, scale, `arange`, the mask (diagonal tiles only), max, maximum, two subtracts, two exps, sum, two multiply-adds, the p @ v matmul. So ~8,500 launches in all. At ~8–10 µs each (Week 1 Day 3's per-op overhead on Colab) that is **~70–85 ms of CPU launch time**.
+   - **Tiled: GPU work per iteration.** The two matmuls are 2 · 12 · 128 · 128 · 64 · 2 ≈ 50 MFLOP, about 12 µs at ~4 TFLOP/s. The elementwise ops each move ~1.5 MB, about 6 µs each, ~10 of them. So ~70 µs of GPU work per iteration against ~140 µs of launching. **It is launch-bound: predict ~70 ms (range 50–90).**
+   - **Naive.** The two big matmuls: 2 · 2 · 12 · 4096² · 64 ≈ 52 GFLOP, ~13 ms at 4 TFLOP/s (no causal saving: naive computes the whole square and masks afterwards). The elementwise passes over 768 MiB tensors (scale, masked_fill, softmax) each read and write ~1.6 GB, ~6.5 ms each at ~250 GB/s, ~20 ms together. **Predict ~35 ms.**
+   - **SDPA.** One fused kernel that skips the future half: ~26 GFLOP. The fp32 path on Turing has no tensor cores, so maybe 2–3 TFLOP/s. **Predict ~10–15 ms.**
+   - **Order: SDPA < naive < tiled.** The tiled version computes half the FLOPs of naive and moves far fewer bytes, but loses anyway, because a Python loop pays a launch for every small op. That is Week 1 Day 3's overhead lesson again: the algorithm is right, and the speed only appears once the loops live inside one kernel, which is what FA2 and Triton tutorial 06 do.
+
+### Measured (Colab T4, one session)
+| quantity | predicted | measured |
+|---|---|---|
+| tiled vs SDPA, T = 1024, causal and non-causal | allclose, max abs diff ~1e-6 | |
+| naive extra memory @ T = 8k | ~6.1 GiB | |
+| tiled extra memory @ T = 8k (and @ 16k) | ~29 MiB (~53 MiB) | |
+| SDPA extra memory @ T = 8k | ~24 MiB | |
+| naive @ T = 16k | OOM | |
+| time @ T = 4096, causal: naive / tiled / SDPA | ~35 / ~70 / ~10–15 ms | |
+
+### Understanding checks (closed book first)
+1. **Checkpoint 3:** derive the online-softmax rescaling, and FA's Θ(N²d²/M) HBM accesses.
+   -
+2. Every difference between FA1's and FA2's Algorithm 1, and what each one saves.
+   -
+3. Why FA2 parallelizes over sequence blocks, and when that matters most.
+   -
+4. Why the forward pass saves the logsumexp, and how the backward pass uses it.
+   -
+5. **Checkpoint 4:** the tiled forward passes allclose and shows O(T) extra memory. Explain the memory plot and the speed result with Predict 1 and 2.
+   -
+
 ## Extra (optional): register blocking → SGEMM 4 (1-D blocktiling) and 5 (2-D blocktiling)
 
 Not part of the Week 2 plan. Reading: siboehm, kernel 4 and kernel 5 sections (https://siboehm.com/articles/22/CUDA-MMM). Code: `csrc/sgemm.cu` (section EXTRA), run with cells X-a → X-c of `colab.ipynb`; results in `results/sgemm_k45.csv` and `results/sgemm_k45.png`.

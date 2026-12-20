@@ -11,6 +11,7 @@ Everything CUDA runs on a T4 through [`colab.ipynb`](colab.ipynb): run the setup
 - `csrc/vec_add.cu` + `vec_add_bench.py`: 1-D vector add and 2-D row-bias add → `results/vec_add.csv`.
 - `csrc/sgemm.cu` + `sgemm_bench.py`: SGEMM kernel 1 (naive), kernel 2 (coalesced), kernel 3 (shared-memory tiles) vs cuBLAS → `results/sgemm.csv`, `results/sgemm.png`. Extra: kernel 4 (1-D register blocking) and kernel 5 (2-D register blocking) → `results/sgemm_k45.csv`, `results/sgemm_k45.png`. The bench prints registers, shared memory and blocks per SM for every kernel.
 - `softmax_triton.py`: row softmax as one fused Triton kernel vs naive PyTorch ops, `torch.softmax` and `torch.compile` → `results/softmax.csv`, `results/softmax.png`.
+- `flash_fwd.py` + `tests/test_flash_fwd.py`: tiled FlashAttention forward in plain PyTorch (FA2 loop order, online softmax, causal block skipping) vs naive attention and SDPA: correctness, peak memory vs T, time at T = 4096 → `results/flash_mem.csv`, `results/flash_mem.png`. The tests run on CPU.
 
 ## Results (Tesla T4, Colab)
 
