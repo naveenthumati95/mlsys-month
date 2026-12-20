@@ -24,7 +24,7 @@ Data: `data/input.txt` (tinyshakespeare, gitignored). HF weights live in `~/.cac
 | Bridge (Dec 5–8) | [00_bridge](00_bridge/) | done ✅ (`bridge-done`) | HF logits max abs diff 1.1e-4; GPT-2 fine-tune val 3.22 |
 | 1: where the time goes | [01_perf](01_perf/) | done ✅ (`week1-done`) | GPT-2 124M speedup ladder: **A100 11.8× (1,002 → 85 ms/step, 193k tok/s, MFU 53%)**, T4 4.9× (1,199 → 243 ms); every rung predicted before measuring |
 | 2: kernels | [02_kernels](02_kernels/) | done ✅ (`week2-done`) | Tiled FlashAttention forward: **224× less memory than naive at T = 8k** (28 MiB vs 6.1 GiB), runs at 16k where naive OOMs; SGEMM from scratch **63% of cuBLAS** (2,633 GFLOP/s, T4); Triton fused softmax 3.9× the unfused ops |
-| 3: distributed | 03_distributed | – | – |
+| 3: distributed | [03_dist](03_dist/) | in progress | – |
 | 4: inference | 04_inference | – | – |
 
 ## Environment log

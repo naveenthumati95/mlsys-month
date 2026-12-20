@@ -1,0 +1,61 @@
+"""
+Training-memory calculator for GPT (Week 3). Pure arithmetic on a GPTConfig: no model is built, nothing
+touches a GPU, so the same functions answer questions about models you can't run (7B, 70B, ZeRO on 8 GPUs).
+
+Day 1: count_params, static_memory   (what stays in memory for the whole run)
+Day 2: activation_memory             (what autograd saves for backward; added on Day 2)
+
+All sizes are in bytes. 1 MiB = 2**20 bytes; use mib() to print.
+Tests: pytest -q tests/test_memcalc.py
+"""
+from mlsys.gpt import GPTConfig
+
+MiB = 2**20
+
+
+def mib(n_bytes: float) -> float:
+    return n_bytes / MiB
+
+
+def count_params(cfg: GPTConfig) -> dict[str, int]:
+    """TODO(you)
+    What: the number of trainable parameters of GPT(cfg), computed from the config alone
+          (never build a model), split by part.
+    Returns: {"wte", "wpe", "blocks", "ln_f", "total"}, where "blocks" is all n_layer blocks together.
+             lm_head is tied to wte, so it adds nothing.
+    Done when: pytest -q tests/test_memcalc.py -k count
+    """
+    raise NotImplementedError
+
+
+def static_memory(cfg: GPTConfig, *, param_bytes: int = 4, grad_bytes: int = 4,
+                  optim_states: int = 2, optim_bytes: int = 4, master_bytes: int = 0) -> dict[str, int]:
+    """TODO(you)
+    What: the bytes that stay in memory for the whole run (everything except activations) when training
+          GPT(cfg), for a precision recipe given by the arguments.
+    Takes: param_bytes   bytes per weight as stored in the model (4 = fp32, 2 = bf16/fp16)
+           grad_bytes    bytes per gradient element
+           optim_states  tensors the optimizer keeps per parameter (AdamW: 2, m and v; SGD without momentum: 0)
+           optim_bytes   bytes per element of each optimizer state
+           master_bytes  bytes per parameter of an extra master copy of the weights (0 if the weights are
+                         already fp32; 4 for the "bf16 weights + fp32 master" recipe)
+    Returns: {"weights", "grads", "optim", "master", "buffers", "total"} in bytes. "buffers" are the
+             non-parameter tensors the model registers (one causal mask per attention layer), stored in the
+             weights' dtype.
+    Done when: pytest -q tests/test_memcalc.py -k static
+    """
+    raise NotImplementedError
+
+
+def report(d: dict[str, int], title: str = "") -> str:
+    """One line per entry in MiB, e.g. report(static_memory(cfg), 'fp32 AdamW')."""
+    lines = [title] if title else []
+    lines += [f"  {k:8s} {mib(v):10.1f} MiB" for k, v in d.items()]
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    cfg = GPTConfig(vocab_size=50304)
+    print(count_params(cfg))
+    print(report(static_memory(cfg), "GPT-2 small, fp32 weights + fp32 AdamW"))
+    print(report(static_memory(cfg, param_bytes=2, grad_bytes=2, master_bytes=4), "bf16 weights + fp32 master + fp32 AdamW"))
