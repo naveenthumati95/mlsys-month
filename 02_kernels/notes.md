@@ -4,7 +4,7 @@ Reference numbers (T4, sm_75): 40 SMs · 8.1 TFLOP/s fp32 · 320 GB/s · L2 4 MB
 
 ## Day 1: the execution model
 
-### Predictions (before running anything)
+### Predictions (made before running)
 1. **Vector add, N = 2²⁶ fp32.** Bytes moved, ideal time at 320 GB/s, and the % of 320 GB/s I expect to reach (and why not 100%):
    - Bytes moved = (3N) * 4 = 12N =  805,306,368 Bytes. Because for each N, 2 Reads (x & y) and 1 Write (z) and fp32 = 4 Bytes of data
    - Ideal time at 320 GB/s = 805306368 / (320 * 10^9) = 2.51 ms
@@ -41,7 +41,7 @@ Reference numbers (T4, sm_75): 40 SMs · 8.1 TFLOP/s fp32 · 320 GB/s · L2 4 MB
 - Prediction 4 missed: the row-bias add reached 228 GB/s, not ~259. Its access pattern is fully coalesced, so that isn't the cause. The likely reason is bytes in flight: each vector-add thread issues two independent 4-byte DRAM loads, while each row-bias thread issues only one (the bias load hits the cache), so the same 32 resident warps keep half as many read bytes in flight. The write share is also higher (1 write per read instead of 1 per 2). PyTorch's `x + b` reaches 243 GB/s, and its elementwise kernel processes several elements per thread, which fits this explanation. This is a hypothesis, not tested yet: Little's law on Day 2 is the tool to check it.
 - One surprise in the N sweep: at N = 2¹⁸ the wall time per call (11.3 µs) is *lower* than the GPU time (16.7 µs). The arrays total 3.1 MB, which fits in the T4's 4 MB L2. `do_bench` flushes L2 before each timed call, so its GPU time is a cold-DRAM number, while the back-to-back wall-clock loop reuses the same arrays and runs from a warm L2. From 2²⁰ (12.6 MB, larger than L2) the two clocks agree again (54.5 vs 51.1 µs).
 
-### Understanding checks
+### Questions and answers
 1. **Indexing and the bounds check.** 1-D: `i = blockIdx.x * blockDim.x + threadIdx.x`. 2-D: `col = blockIdx.x * blockDim.x + threadIdx.x` and `row = blockIdx.y * blockDim.y + threadIdx.y`, with element (row, col) at offset `row * N + col`. The grid is rounded up with a ceiling division, so when n is not a multiple of the block size the last block has threads whose index is ≥ n. Without `if (i < n)` they read past the end of a and b and write past the end of c. That is either an illegal-address error or, worse, a silent overwrite of whatever tensor the caching allocator placed next. The correctness check covers this with n = 1, 257, 1000 and 2²⁰ + 3, and shapes like (37, 4099).
 2. **Why blocks.** Threads in one block run on the same SM, so they can (a) share data through that SM's shared memory and (b) wait for each other with `__syncthreads()`. Threads in different blocks can do neither. Because blocks can't depend on each other, the block scheduler may run them in any order on any SM. A GPU with more SMs simply runs more blocks at once, so the same kernel runs unchanged on the T4's 40 SMs and the A100's 108.
 3. **Divergence.** `threadIdx.x % 2 == 0` diverges: every warp has 16 even and 16 odd lanes, so the warp runs A() with the odd lanes masked off and then B() with the even lanes masked off. Both paths cost their full time, and each lane is idle for one of them. `(threadIdx.x / 32) % 2 == 0` gives the same answer for all 32 lanes of a warp (they share `threadIdx.x / 32`), so each warp takes exactly one path. Different warps taking different paths costs nothing, because warps are scheduled independently.
@@ -51,7 +51,7 @@ Reference numbers (T4, sm_75): 40 SMs · 8.1 TFLOP/s fp32 · 320 GB/s · L2 4 MB
 
 ## Day 2: memory hierarchy, coalescing, latency hiding, occupancy → SGEMM 1 → 2
 
-### Predictions (before running anything)
+### Predictions (made before running)
 1. **Kernel 1 (naive, `threadIdx.x` along rows of C) at M = N = K = 4096.** Sectors per warp for one inner-loop load of A and of B; total bytes if every sector came from DRAM; time at 320 GB/s; GFLOP/s (FLOPs = 2·4096³). Then why the real number will be higher (what L1/L2 catch):
    - The 32 thread (one warp) were at the same column but different rows, so 32 sectors of A and 1 sector of B. Total = 33 * 32 B = 1056 B.
    - For the whole matmul: warp iterations = 4096^3 / 32 = 2^31 = 2.15 billion.
@@ -92,7 +92,7 @@ Reference numbers (T4, sm_75): 40 SMs · 8.1 TFLOP/s fp32 · 320 GB/s · L2 4 MB
 - **cuBLAS:** 4,179 GFLOP/s at 4096 is a bit below the Week 1 number (4,340 on Dec 10). 2048 is faster (4,729) than 4096. A likely reason is the 70 W power cap: a 4096 SGEMM runs for 33 ms per call back to back, long enough for the clock to drop, while 1024 is too small to fill the GPU efficiently (2,979). This is an interpretation; clocks weren't logged.
 - **Registers:** nvcc used 52 registers per thread, not the 26 from my clang build. 52 × 1024 = 53,248 ≤ 65,536, so it is still 1 block per SM and 100% occupancy. Prediction 4 stands.
 
-### Understanding checks
+### Questions and answers
 1. **One warp, kernel 1 vs kernel 2.** In kernel 1 a warp is 32 consecutive rows in one column. Per k-step, its A load hits 32 addresses K × 4 = 16 KB apart: **32 sectors** for 128 useful bytes. Its B load is one address shared by all 32 threads: **1 sector**. The final C write goes to 32 rows of one column: 32 sectors, but only once per thread. In kernel 2 a warp is one row and 32 consecutive columns. Per k-step, A is one shared address (**1 sector**) and B is 128 contiguous bytes (**4 sectors**, all used), and the C write is 4 sectors. That is 33 vs 5 sector requests per k-step, 6.6× fewer. The measured 9.4× is larger because kernel 2's few sectors are also shared by the other 31 warps of its block and stay in L1, while kernel 1's 32 scattered lines per warp overflow L1 and go to L2 (≈1.0 TB/s of requests served, see above).
 2. **Little's law.** Bytes in flight = bandwidth × latency. To sustain 320 GB/s with ~500 ns DRAM latency the T4 needs 320e9 × 500e-9 = **160 KB in flight** across the GPU, which is **4 KB per SM** (40 SMs). For example, 32 resident warps each with one coalesced 128-byte load outstanding is exactly 4 KB. Day 1 fits this: vector add with block 32 had only 16 resident warps per SM, half the loads in flight, and reached about half the bandwidth (137 vs 259 GB/s). It is also consistent with the row-bias add (one DRAM load per thread instead of two) reaching less than vector add.
 3. **Occupancy limits.** Resident warps per SM are limited by whichever runs out first: (1) threads per SM (1024 on the T4), (2) blocks per SM (16), (3) registers (64K per SM, shared by all resident threads), (4) shared memory (up to 64 KB per SM). For **64 registers/thread and 256-thread blocks with no shared memory**: one block needs 64 × 256 = 16,384 registers, so registers allow 65,536 / 16,384 = 4 blocks. Threads allow 1024 / 256 = 4 blocks, and the block limit (16) doesn't bind. So 4 blocks = 1024 threads = 32 warps: **100% occupancy**. Today's kernels: 52 × 1024 = 53,248 registers per block, so 1 block per SM, also 100%. With 1024-thread blocks, anything above 64 registers per thread would not fit at all, and the launch would fail with "too many resources requested".
@@ -100,7 +100,7 @@ Reference numbers (T4, sm_75): 40 SMs · 8.1 TFLOP/s fp32 · 320 GB/s · L2 4 MB
 
 ## Day 3: shared-memory tiling, the matmul roofline, register blocking → SGEMM 3
 
-### Predictions (before running anything)
+### Predictions (made before running)
 1. **Kernel 3's global arithmetic intensity with BLOCK = 32.** Bytes one block loads from global memory over the whole K loop, its FLOPs, the ratio, compared with kernel 2 and with the T4's ridge point (~25 FLOP/byte). Still DRAM-bound?
    - It loads the whole respective rows and columns in both A and B, so Bytes = (32 * K + 32 * K) * 4 B = 256K B
    - We are basically multiplying a 32 X K matrix with K X 32, so FLOPs = 2 * (32 * K * 32) = 2048K B
@@ -135,8 +135,8 @@ Plot: `results/sgemm.png` (GFLOP/s vs size, log scale, all four plus the fp32 pe
 - **Kernel 3 slows down as the matrix grows (947 → 874 → 834).** A kernel limited only by shared-memory throughput would run at the same speed at every size, because the inner loop is identical. The drop means part of the time goes to waiting for tile loads from global memory, and that wait grows as fewer tiles hit in L2 (A and B are 4 MB each at 1024 vs 64 MB at 4096). That is the per-tile barrier stall from Predict 3: with one block per SM, nothing covers the global-load latency. So kernel 3 is limited by shared-memory throughput **plus** exposed load latency at the barriers, not by shared memory alone.
 - **Registers:** 42, below the 64 limit. Unlike Day 2, nvcc used about the same count as the clang build (40).
 
-### Understanding checks
-1. **Checkpoint 1: why kernel 1 is slow and what kernels 2 and 3 fix.** All three do 2·M·N·K FLOPs; they differ in how many bytes they make the memory system fetch per FLOP. **Kernel 1:** a warp is 32 rows of one column, so each step its A load hits 32 addresses K floats apart (32 sectors) and its B load is a broadcast (1 sector): 33 sectors = 1,056 B requested for 64 FLOPs, **≈ 0.06 FLOP per requested byte**. The 32 scattered lines per warp overflow L1, so most of those requests go to L2: 62 GFLOP/s. **Kernel 2** swaps the mapping so a warp is one row and 32 consecutive columns: A is a broadcast (1 sector), B is 128 contiguous bytes (4 sectors), 160 B for 64 FLOPs, **≈ 0.4 FLOP/B**, and the block's 32 warps share those B sectors in L1: 546–582 GFLOP/s (9.4×). It fixes the access pattern but still loads every A and B element once per output: each thread reads 2K floats for 2K FLOPs, a global AI of **0.25 FLOP/B**. **Kernel 3** fixes the reuse: each block copies a 32 × 32 tile of A and of B into shared memory once and every thread reads it 32 times, so global traffic drops 32×, to **8 FLOP/B**. That moves the limit from global memory to shared memory (and barrier stalls): 834 GFLOP/s, 1.5× kernel 2. It is still only 22% of cuBLAS, because each FMA still needs two shared-memory reads.
+### Questions and answers
+1. **Why kernel 1 is slow and what kernels 2 and 3 fix.** All three do 2·M·N·K FLOPs; they differ in how many bytes they make the memory system fetch per FLOP. **Kernel 1:** a warp is 32 rows of one column, so each step its A load hits 32 addresses K floats apart (32 sectors) and its B load is a broadcast (1 sector): 33 sectors = 1,056 B requested for 64 FLOPs, **≈ 0.06 FLOP per requested byte**. The 32 scattered lines per warp overflow L1, so most of those requests go to L2: 62 GFLOP/s. **Kernel 2** swaps the mapping so a warp is one row and 32 consecutive columns: A is a broadcast (1 sector), B is 128 contiguous bytes (4 sectors), 160 B for 64 FLOPs, **≈ 0.4 FLOP/B**, and the block's 32 warps share those B sectors in L1: 546–582 GFLOP/s (9.4×). It fixes the access pattern but still loads every A and B element once per output: each thread reads 2K floats for 2K FLOPs, a global AI of **0.25 FLOP/B**. **Kernel 3** fixes the reuse: each block copies a 32 × 32 tile of A and of B into shared memory once and every thread reads it 32 times, so global traffic drops 32×, to **8 FLOP/B**. That moves the limit from global memory to shared memory (and barrier stalls): 834 GFLOP/s, 1.5× kernel 2. It is still only 22% of cuBLAS, because each FMA still needs two shared-memory reads.
 2. **The two barriers.** Without the **first** `__syncthreads()`, a warp can start the inner loop before other warps have written their elements of As and Bs, so it reads stale values from the previous tile (or uninitialized memory on the first tile) and computes wrong sums. Without the **second**, a fast warp can finish its inner loop, go on to the next tile and overwrite As/Bs while slower warps are still reading the current tile, so they mix two tiles. Both bugs depend on timing, so they appear and disappear between runs and sizes.
 3. **Bank conflicts in the inner loop.** A warp has one `ty` and `tx` = 0 … 31. `As[ty][kk]` is the same word for all 32 lanes: a broadcast, served in one access, no conflict. `Bs[kk][tx]` is 32 consecutive floats; word i sits in bank i mod 32, so the 32 lanes hit 32 different banks: one access, no conflict. The tile stores `As[ty][tx]` and `Bs[ty][tx]` are also 32 consecutive words. So kernel 3 has no bank conflicts. With the indices swapped (`As[tx][kk]`), the 32 lanes would read 32 words that are 32 floats apart, all in the same bank: a 32-way conflict, 32 accesses instead of 1.
 4. **Why register blocking raises arithmetic intensity with respect to shared memory.** In kernel 3 each thread computes 1 output, so every FMA needs 2 shared-memory reads (one A value, one B value): 8 bytes for 2 FLOPs, **0.25 FLOP per shared byte**. In kernel 4 each thread computes TM = 8 outputs in one column. For each `kk` it reads one B value into a register and 8 A values, then does 8 FMAs that all reuse the B register: 9 reads for 8 FMAs, about 1.1 reads per FMA instead of 2, **≈ 0.44 FLOP/B**. Kernel 5 extends this to an 8 × 8 block of outputs per thread: 8 A values + 8 B values in registers feed 64 FMAs, 16 reads for 64 FMAs = 0.25 reads per FMA, **2 FLOP/B**, 8× kernel 3. Because the reused values sit in registers, which cost nothing extra to read, shared memory stops being the bottleneck and the FMA units can run closer to their peak. The price is more registers per thread, so lower occupancy.
@@ -146,7 +146,7 @@ Plot: `results/sgemm.png` (GFLOP/s vs size, log scale, all four plus the fp32 pe
 
 Baselines in `softmax_triton.py`: **naive** = max, subtract, exp, sum, divide as separate PyTorch ops (one kernel each); **torch** = `torch.softmax`, already a hand-fused CUDA kernel; **compiled** = `torch.compile(naive)`. GB/s is effective bandwidth: 2·M·N·4 bytes (read x once, write y once) ÷ time.
 
-### Predictions (before running anything)
+### Predictions (made before running)
 1. **Bytes moved for a (4096, N) fp32 tensor.** Kernels in the naive version and the DRAM bytes each reads and writes (in units of M·N·4 B; the (M, 1) row vectors are tiny); total vs the fused kernel's 2·M·N·4 B; predicted fused speedup over naive at N = 1024:
    - eager softmax moves 16M(2*N + 1) bytes.
    - fused kernel moves 8MN bytes.
@@ -159,10 +159,10 @@ Baselines in `softmax_triton.py`: **naive** = max, subtract, exp, sum, divide as
    - **triton, small N (256–512): a bit lower, ~210 GB/s at 256 and ~230 at 512.** At N = 256 the kernel moves 2·4096·256·4 = 8 MB, which takes ~32 µs at 250 GB/s; adding the fixed ~5 µs launch cost gives 32 / 37 ≈ 86% of the ceiling. At N = 512 it moves 16 MB (~64 µs), so the launch is only ~7% and the dip almost disappears. (Latency hiding is not the problem here: 8 small programs per SM keep ~8 KB in flight, more than the ~4 KB per SM that Little's law needs.)
    - **triton, N = 16384: a small dip, ~10–20%.** This is where "where does the row live?" matters. The whole row lives in **registers**: a 64 KB row over 16 warps (512 threads) is 32 floats per thread for x alone, plus the temporaries (x − max, exp). At roughly 100 registers per thread, one program uses 512 × 100 ≈ 51K of the SM's 64K registers, so only **1 program fits per SM**. That program runs its phases one after another: load the row, reduce, exp, reduce, divide, store. While it is reducing there are no loads in flight, and no second program is there to overlap its own loads with that compute, so DRAM sits idle for part of the time. (At N = 8192, 16 floats per thread, two programs fit per SM and cover for each other, which is why the dip shows up only at 16384.) Just past 16384 (not in this sweep), the row no longer fits in registers and spills to local memory, which lives in DRAM. That is the real cliff, and the fix is the online softmax (understanding check 4).
    - **naive: ~4× below triton across the range, ~55–65 GB/s effective.** Each of its 5 kernels streams the full tensor through DRAM, whatever N is. At N = 256 two effects pull in opposite directions, so treat that point as uncertain. The 4 MB tensor is about the size of the T4's 4 MB L2, so some of naive's re-reads may hit in L2, which helps it. But it also pays 5 launches instead of 1, which hurts it.
-   - **torch.softmax: about equal to triton up to ~8192, then a dip at 16384 (~20–30% below triton).** Up to N = 1024, PyTorch uses a kernel that holds the row in registers, one warp per row, which is the same idea as yours. For longer rows it uses one block per row and stages the row in shared memory, so it still reads DRAM only once. At N = 16384 the 64 KB row no longer fits in the 48 KB default shared memory per block. It then falls back to a kernel that reads the row from global memory 2–3 times (once for max, once for sum, once for the output). Most of those re-reads hit L2, so the dip is moderate, not 2–3×. (Medium confidence: this depends on PyTorch's internal dispatch thresholds.)
-   - **compiled: matches triton for short rows, falls ~15–30% behind for N ≥ 2048.** For short rows, Inductor generates a "persistent reduction": the whole row is held in registers, essentially your kernel. For long rows it switches to a looped reduction that walks the row in chunks. One pass computes max and sum (online), and a second pass re-reads the row to write the output. That is 2 reads + 1 write instead of 1 + 1, which is 1.5× the bytes if both reads come from DRAM. The second read partly hits L2, so expect a loss of less than 33%.
+   - **torch.softmax: about equal to triton up to ~8192, then a dip at 16384 (~20–30% below triton).** Up to N = 1024, PyTorch uses a kernel that holds the row in registers, one warp per row, which is the same idea as the Triton kernel. For longer rows it uses one block per row and stages the row in shared memory, so it still reads DRAM only once. At N = 16384 the 64 KB row no longer fits in the 48 KB default shared memory per block. It then falls back to a kernel that reads the row from global memory 2–3 times (once for max, once for sum, once for the output). Most of those re-reads hit L2, so the dip is moderate, not 2–3×. (Medium confidence: this depends on PyTorch's internal dispatch thresholds.)
+   - **compiled: matches triton for short rows, falls ~15–30% behind for N ≥ 2048.** For short rows, Inductor generates a "persistent reduction": the whole row is held in registers, essentially the same as the Triton kernel. For long rows it switches to a looped reduction that walks the row in chunks. One pass computes max and sum (online), and a second pass re-reads the row to write the output. That is 2 reads + 1 write instead of 1 + 1, which is 1.5× the bytes if both reads come from DRAM. The second read partly hits L2, so expect a loss of less than 33%.
    - **Where the fused advantage shrinks:** against naive, only at the very small end (N = 256, if L2 helps naive). Against torch and compiled, there is no advantage at all for short rows (all three are one-read-one-write kernels at the bandwidth ceiling). triton should only pull ahead for long rows, where the other two stop holding the row on-chip and go back to DRAM/L2 for it.
-3. **Will `torch.compile` beat, match or lose to your kernel?** One sentence:
+3. **Will `torch.compile` beat, match or lose to the fused Triton kernel?**
    - It should **match** my kernel within ~5% for N ≤ 1024, because Inductor generates essentially the same register-resident Triton kernel, and **lose by ~15–30%** for N ≥ 2048, because it switches to a looped reduction that reads each row twice.
 
 ### Measured (Colab T4, one session, Dec 19, commit 75380e0)
@@ -185,7 +185,7 @@ Correctness (D4-a): PASS for all shapes, including non-powers of 2 and the large
 - **torch.compile matched triton everywhere: that prediction was wrong.** I expected Inductor to switch to a looped reduction that reads each row twice for long rows. It either kept the whole row in registers (a "persistent reduction") for these fixed shapes, or its second read came entirely from cache. To see which, run it once with `TORCH_LOGS=output_code` and check whether the generated kernel has a loop over the row (`for roffset in range(...)`).
 - **Small N: Triton paid more launch overhead than predicted.** At N = 256 the kernel moves 8 MB, which should take ~36 µs at its plateau of ~230 GB/s. It took 48 µs, so ~11 µs went to launch, where torch.softmax spent ~4 µs (40 µs, 209 GB/s). The most likely reason is Triton's Python-side launcher (argument handling and a kernel-cache lookup on every call). `do_bench` times between CUDA events recorded around the call, so CPU launch time shows up when the kernel is this short. At N = 512 the kernel runs for 74 µs and the gap is gone.
 
-### Understanding checks
+### Questions and answers
 1. **What Triton did for me, and what it left to me.** Three things I did not write that I wrote by hand in CUDA:
    - **Per-thread index math.** In CUDA every thread computed its own element from `blockIdx`, `blockDim` and `threadIdx`. Here the program has one row index (`tl.program_id(0)`) and a vector of offsets (`tl.arange`), and Triton decides which thread holds which elements.
    - **Coalesced, vectorized loads and stores.** Triton spreads the row across the 32 lanes of each warp so that one warp's load covers contiguous memory, and it uses wide vector loads.
@@ -216,7 +216,7 @@ Correctness (D4-a): PASS for all shapes, including non-powers of 2 and the large
 
 Code: `flash_fwd.py` (naive reference, SDPA, and `flash_attn_fwd`, the tiled forward in FA2 loop order: outer loop over Q blocks of 128 rows, inner loop over K/V blocks of 128, batched over B and heads), `tests/test_flash_fwd.py` (CPU). Setup for every prediction: **B = 1, nh = 12, d = 64, fp32, causal**, which is GPT-2 124M's attention shape. "Extra memory" = peak allocated during one forward minus what was allocated before it (q, k, v excluded, the output included).
 
-### Predictions (before running anything)
+### Predictions (made before running)
 1. **Peak memory.**
    - **One (B, nh, T, T) score tensor** = 1 · 12 · T² · 4 bytes = **48·T² bytes**: 48 MiB at T = 1k, 192 MiB at 2k, 768 MiB at 4k, 3 GiB at 8k, 12 GiB at 16k. It grows 4× per doubling of T.
    - **How many naive holds at once.** `(q @ kᵀ) * scale` creates the matmul result and then a scaled copy, so 2 are alive at that moment. `masked_fill` creates a new tensor while the old one is alive (2). `softmax` reads s and writes p (2). Plus the bool causal mask, T² bytes (1/48 of a score tensor). So the peak is about **2 score tensors ≈ 98·T² bytes: ~98 MiB at 1k, ~390 MiB at 2k, ~1.5 GiB at 4k, ~6.1 GiB at 8k.**
@@ -232,31 +232,54 @@ Code: `flash_fwd.py` (naive reference, SDPA, and `flash_attn_fwd`, the tiled for
    - **SDPA.** One fused kernel that skips the future half: ~26 GFLOP. The fp32 path on Turing has no tensor cores, so maybe 2–3 TFLOP/s. **Predict ~10–15 ms.**
    - **Order: SDPA < naive < tiled.** The tiled version computes half the FLOPs of naive and moves far fewer bytes, but loses anyway, because a Python loop pays a launch for every small op. That is Week 1 Day 3's overhead lesson again: the algorithm is right, and the speed only appears once the loops live inside one kernel, which is what FA2 and Triton tutorial 06 do.
 
-### Measured (Colab T4, one session)
+### Measured (Colab T4, one session, Dec 20, commit e8fcf23)
 | quantity | predicted | measured |
 |---|---|---|
-| tiled vs SDPA, T = 1024, causal and non-causal | allclose, max abs diff ~1e-6 | |
-| naive extra memory @ T = 8k | ~6.1 GiB | |
-| tiled extra memory @ T = 8k (and @ 16k) | ~29 MiB (~53 MiB) | |
-| SDPA extra memory @ T = 8k | ~24 MiB | |
-| naive @ T = 16k | OOM | |
-| time @ T = 4096, causal: naive / tiled / SDPA | ~35 / ~70 / ~10–15 ms | |
+| tiled vs SDPA, T = 1024, causal and non-causal | allclose, max abs diff ~1e-6 | **pass** (< 1e-4 on the T4); CPU tests 18/18 (odd T, block_q ≠ block_k, logsumexp, huge scores) |
+| naive extra memory @ T = 8k | ~6.1 GiB | **6,232 MiB (6.1 GiB)** |
+| tiled extra memory @ T = 8k (and @ 16k) | ~29 MiB (~53 MiB) | **27.8 MiB (52.2 MiB)** |
+| SDPA extra memory @ T = 8k | ~24 MiB | **24.0 MiB** |
+| naive @ T = 16k | OOM | **OOM** |
+| time @ T = 4096, causal: naive / tiled / SDPA | ~35 / ~70 / ~10–15 ms | **40.7 / 262.9 / 8.5 ms** |
 
-### Understanding checks (closed book first)
-1. **Checkpoint 3:** derive the online-softmax rescaling, and FA's Θ(N²d²/M) HBM accesses.
-   -
-2. Every difference between FA1's and FA2's Algorithm 1, and what each one saves.
-   -
-3. Why FA2 parallelizes over sequence blocks, and when that matters most.
-   -
-4. Why the forward pass saves the logsumexp, and how the backward pass uses it.
-   -
-5. **Checkpoint 4:** the tiled forward passes allclose and shows O(T) extra memory. Explain the memory plot and the speed result with Predict 1 and 2.
-   -
+Full memory sweep (MiB of extra memory, causal):
 
-## Extra (optional): register blocking → SGEMM 4 (1-D blocktiling) and 5 (2-D blocktiling)
+| T | naive | tiled | SDPA | naive / tiled |
+|---|---|---|---|---|
+| 1,024 | 100 | 6.45 | 3.0 | 16× |
+| 2,048 | 394 | 9.49 | 6.0 | 42× |
+| 4,096 | 1,564 | 15.6 | 12.0 | 100× |
+| 8,192 | 6,232 | 27.8 | 24.0 | **224×** |
+| 16,384 | OOM | 52.2 | 48.0 | — |
 
-Not part of the Week 2 plan. Reading: siboehm, kernel 4 and kernel 5 sections (https://siboehm.com/articles/22/CUDA-MMM). Code: `csrc/sgemm.cu` (section EXTRA), run with cells X-a → X-c of `colab.ipynb`; results in `results/sgemm_k45.csv` and `results/sgemm_k45.png`.
+Plot: `results/flash_mem.png` (log scale).
+
+**Where the predictions held and where they didn't.**
+- **All the memory predictions held, within ~5%.** Naive grows exactly 4× per doubling of T (100 → 394 → 1,564 → 6,232 MiB), which is 2 score tensors (98·T² bytes), as counted. At 16k it would need ~24.5 GiB, and the run failed with OOM on the 15 GB T4.
+- **The tiled version is O(T), and the split into "output + constant tiles" shows directly in the numbers.** Its increments per doubling are 3.0, 6.1, 12.2, 24.4 MiB, which is exactly the output O growing by 3 KiB per token. The rest is a constant ~3.4 MiB of tiles (predicted ~5 MiB, so ~3 tiles alive at once instead of 4–5). At 8k it needs 224× less memory than naive, and at 16k it still needs only 52 MiB.
+- **SDPA's extra memory is exactly the output: 3 KiB · T** (3, 6, 12, 24, 48 MiB). It never builds a score matrix and has no per-block PyTorch temporaries, so it sits just under the tiled line.
+- **Naive time held (40.7 vs ~35 ms), and SDPA was a bit faster than predicted (8.5 vs 10–15 ms).** The causal forward is ~26 GFLOP, so SDPA ran at ~3.0 TFLOP/s in fp32 on the T4.
+- **The tiled time was 3.8× worse than predicted: 263 ms vs ~70 ms. The order held (SDPA < naive < tiled), the size of the gap didn't.** 263 ms over 528 inner iterations is ~500 µs per iteration, against ~70–100 µs of GPU work. An iteration makes ~18 PyTorch calls (13 kernels, plus `arange`, three slicing views and a transpose), so that is ~28 µs per call, about 3× the 8–10 µs per op I assumed. The most likely reason is the per-call CPU cost on Colab's slow 2-vCPU host: Python, the dispatcher, the caching allocator and view creation, not just the launch itself. `do_bench` records CUDA events around the whole call, so every gap where the GPU waits for the CPU counts. One `torch.profiler` trace of a single call would confirm it: the GPU timeline should be mostly empty, with short kernels separated by gaps.
+- **The lesson, in numbers:** the tiled forward does half of naive's FLOPs and needs 1/100 of its memory at 4k, and it is still 6.5× slower than naive and 31× slower than SDPA. The FA algorithm only pays off when both loops run inside one kernel, with m, ℓ and the accumulator in registers (Triton tutorial 06, FA2).
+
+### Questions and answers
+1. **The online-softmax rescaling, and FA's Θ(N²d²/M) HBM accesses.**
+   - **Rescaling.** Split one row of scores into two blocks x⁽¹⁾ and x⁽²⁾. For each block keep mᵢ = max(x⁽ⁱ⁾), ℓᵢ = Σ exp(x − mᵢ) and the un-normalized output oᵢ = Σ exp(x − mᵢ)·v. Because exp(x − m) = exp(x − mᵢ)·exp(mᵢ − m), the combined row with m = max(m₁, m₂) has ℓ = exp(m₁ − m)·ℓ₁ + exp(m₂ − m)·ℓ₂ and o = exp(m₁ − m)·o₁ + exp(m₂ − m)·o₂, and the answer is o / ℓ. Processing blocks one at a time, the old state is block 1 and the new tile is block 2, which gives exactly the loop update: m_new = max(m, rowmax(s)), α = exp(m − m_new), p = exp(s − m_new), ℓ = α·ℓ + rowsum(p), o = α·o + p·V. Every exponent is ≤ 0, so nothing overflows (the huge-score test).
+   - **HBM accesses.** With on-chip memory M, FA1 loads K and V in blocks of B_c = Θ(M/d) rows, so its outer loop runs T_c = N / B_c = Θ(Nd/M) times. Each outer iteration streams all of Q and all of O, ℓ, m through HBM (read and write): Θ(Nd) per iteration. Total: Θ(Nd) · Θ(Nd/M) = **Θ(N²d²/M)**. Standard attention reads and writes the N × N matrix: Θ(Nd + N²). For d = 64 and M ≈ 100 KB (~25K floats), d²/M ≈ 0.16, so FA moves several times fewer bytes than the N² term, and the advantage grows with M.
+2. **FA1 vs FA2, Algorithm 1 side by side.**
+   - **Loop order.** FA1: the outer loop is over K/V blocks and the inner loop over Q blocks, so the partial O, ℓ and m of every Q block are read from and written back to HBM on every outer iteration. FA2: the outer loop is over Q blocks, so one Q block's O, ℓ and m stay on-chip for its whole inner loop and are written once. *Saves:* the repeated O/ℓ/m HBM traffic.
+   - **Un-normalized output.** FA1 rescales O by diag(ℓ)⁻¹ on every step. FA2 keeps Õ un-normalized and divides by ℓ once at the end. *Saves:* non-matmul FLOPs, which cost ~16× more than matmul FLOPs on tensor cores.
+   - **Only the logsumexp is saved.** FA1 stores m and ℓ for the backward pass; FA2 stores L = m + log ℓ. *Saves:* memory and a read in the backward pass.
+   - **Parallelism over the sequence.** FA1 parallelizes over batch × heads; FA2 also over Q blocks. *Saves:* idle SMs (check 3).
+   - **Warp partitioning inside a block.** FA1 splits K/V across the 4 warps ("split-K"), so the warps' partial results must be combined through shared memory with synchronization. FA2 splits Q across warps, and each warp's rows are independent. *Saves:* shared-memory reads/writes and barriers.
+   - **Causal block skipping.** Tiles entirely in the future are never computed, and only the diagonal tiles need an element-wise mask. *Saves:* about half the work (this is `kv_end = q_end` in `flash_fwd.py`).
+3. **Why FA2 parallelizes over sequence blocks.** In FA2's loop order each Q block has its own m, ℓ and O and never needs another block's, so Q blocks are independent work units and can be separate thread blocks. FA1 used one thread block per (batch, head), which is B · nh blocks. That is enough when B · nh is large, but long sequences force a small batch to fit in memory: B = 1 with 16 heads is 16 thread blocks on an A100's 108 SMs, ~15% of the GPU busy. FA2 adds T / B_r blocks per head: at T = 8k and B_r = 128 that is 64 × 16 = 1,024 blocks. It matters most for **long sequences with small batch or few heads**: long-context training and the prefill of one long prompt at inference.
+4. **Why the forward pass saves the logsumexp.** The backward pass needs P = softmax(S) to compute dV = Pᵀ·dO and dS = P ∘ (dP − D). Storing P is O(N²) memory, which is what FA avoids. Instead the backward pass recomputes S = Q·Kᵀ tile by tile and gets P directly as P = exp(S − L) using the saved L, one number per row: no running max, no second pass, and O(N) extra storage. In `flash_fwd.py` this is `lse = m + log(l)`, and the tests check it against `torch.logsumexp` of the full masked score matrix.
+5. **The tiled forward: correctness, memory and speed.** It passes allclose against SDPA (T = 1024, causal and non-causal) and 18 CPU tests, including T not a multiple of the block size, block_q ≠ block_k, the logsumexp and scores in the thousands. Its extra memory is O(T): the output (3 KiB per token) plus a constant ~3.4 MiB of tiles, against naive's O(T²) 98·T² bytes. That is 224× less at 8k, and it still runs at 16k where naive is OOM. Its speed is the opposite story: 263 ms at T = 4096, 6.5× slower than naive and 31× slower than SDPA, because 528 inner iterations × ~18 PyTorch calls are bound by CPU-side per-call cost (~500 µs per iteration for ~70–100 µs of GPU work). The algorithm gives the memory, and a single fused kernel gives the speed.
+
+## Extra: register blocking → SGEMM 4 (1-D blocktiling) and 5 (2-D blocktiling)
+
+Beyond kernel 3. Reading: siboehm, kernel 4 and kernel 5 sections (https://siboehm.com/articles/22/CUDA-MMM). Code: `csrc/sgemm.cu` (section EXTRA), run with cells X-a → X-c of `colab.ipynb`; results in `results/sgemm_k45.csv` and `results/sgemm_k45.png`.
 
 | | kernel 3 | kernel 4 | kernel 5 |
 |---|---|---|---|
@@ -265,7 +288,7 @@ Not part of the Week 2 plan. Reading: siboehm, kernel 4 and kernel 5 sections (h
 | outputs per thread | 1 | TM = 8 (a column strip) | TM x TN = 8 x 8 |
 | shared memory per block | 8 KB | 4 KB | 8 KB |
 
-### Predictions (before running anything)
+### Predictions (made before running)
 1. **Shared-memory ceiling for kernels 4 and 5.** Day 3 check 4 gives the shared-memory reads per FMA for each kernel. Turn each into a TFLOP/s ceiling the way Day 3 Predict 2 did for kernel 3 (1.79 TFLOP/s: ~1 shared access per cycle per SM, 40 SMs, ~1.4 GHz). Count per warp, not per thread: for each `dotIdx`, how many shared-memory accesses does one warp make (watch for broadcasts), and how many FMAs does it do? Compare each ceiling with the FMA ceiling (7.2 TFLOP/s) and say which one binds.
    - **How the count works.** The shared-memory pipe of a T4 SM serves one access ("wavefront") per cycle: 32 banks × 4 B. A warp's load costs one wavefront if all 32 lanes read the same word (broadcast) or 32 different banks, and n wavefronts if n different words sit in the same bank (an n-way bank conflict). The FMA units do 64 lanes × 2 = 128 FLOP/cycle per SM. Kernel 3 for comparison: per `kk` a warp makes 2 accesses for 32 FMAs = 64 FLOP, so 32 FLOP/cycle → 1.79 TFLOP/s at 40 SMs × 1.4 GHz.
    - **Kernel 4.** A warp is 32 consecutive `tid`s: one `threadRow` and 32 consecutive `threadCol`s. Per `dotIdx` it reads `Bs(dotIdx, threadCol)`: 32 consecutive words, 1 access. Then it makes 8 reads of `As(threadRow·8 + i, dotIdx)`: every lane reads the same word, so each is a broadcast, 8 accesses. That is 9 accesses for 8 FMAs per lane = 256 FMAs = 512 FLOP per warp → 512 / 9 ≈ 57 FLOP/cycle → **shared-memory ceiling ≈ 3.2 TFLOP/s** (57 × 40 × 1.4 GHz), 1.8× kernel 3's. It is still below the FMA ceiling (7.2 TFLOP/s), so **shared memory still binds**, but each access now feeds about 0.9 FMAs per lane (8 FMAs for 9 accesses) instead of kernel 3's 0.5.
@@ -303,7 +326,7 @@ Plot: `results/sgemm_k45.png` (GFLOP/s vs size, log scale, all six plus the fp32
 - **The predicted dip for kernel 5 at n = 1024 was small: −5% vs 2048.** 64 blocks for 80 slots leaves 16 SMs with one block instead of two, but one block of 8 warps with 64 independent FMAs each still keeps an SM fairly busy. At 1024 kernel 5 reaches 85% of cuBLAS, because cuBLAS itself is weak at that size (3,042 GFLOP/s).
 - **This session ran at normal speed.** cuBLAS got 4,151 GFLOP/s at 4096 (Dec 16: 4,179; Dec 17: 3,749), and kernel 3 got 884 vs 834 on Dec 17, so the Dec 17 session was the slow one.
 
-### Understanding checks
+### Questions and answers
 1. Why kernel 5 is faster than kernel 4, in shared-memory accesses per FMA and in global bytes per FLOP.
    - **Shared memory.** Per `dotIdx` a kernel 4 warp makes 9 accesses for 8 warp-FMAs (1.1 per warp-FMA, 57 FLOP/cycle per SM), and a kernel 5 warp makes 48 accesses for 64 warp-FMAs (0.75 per warp-FMA, 85 FLOP/cycle), even with its bank conflicts. Kernel 3 needed 2 per warp-FMA. Holding an 8 × 8 block of outputs lets each loaded A value be reused across 8 columns and each B value across 8 rows, instead of reusing only the B value as kernel 4 does.
    - **Global memory.** The C tile per block grows from 64 × 64 to 128 × 128, so global arithmetic intensity doubles from 16 to 32 FLOP/byte: half the global bytes per FLOP, and half as many tile loads and barriers per FLOP.
@@ -317,3 +340,11 @@ Plot: `results/sgemm_k45.png` (GFLOP/s vs size, log scale, all six plus the fp32
    - **Kernel 6, vectorized memory access:** global loads become 128-bit (`float4`) loads, and As is stored transposed in shared memory so that `regM` is 8 contiguous floats read with two 128-bit shared loads. This removes most of the shared-memory instructions and the 2-way conflict on As, and cuts global load instructions by 4×.
    - **Kernel 10, warptiling:** adds a level between the block tile and the thread tile, so that the 32 threads of a warp compute one contiguous warp tile. Each warp's shared reads then hit distinct banks or broadcast (no conflicts), and register reuse improves. siboehm reaches 93.7% of cuBLAS with it.
    - **Also:** kernel 9 autotunes BM, BN, BK, TM, TN for the specific GPU, and double buffering (loading the next tile into a second shared buffer while computing the current one) hides the global-load latency at the barriers, which matters most when only 1–2 blocks fit per SM.
+
+## Latency hiding and occupancy: what this week's numbers show
+
+- **Why more warps help.** A DRAM load takes ~500 ns at idle and more under load. An SM hides that wait only by issuing instructions from other warps whose operands are ready. By Little's law the T4 needs 320 GB/s × ~500 ns ≈ 160 KB in flight, ~4 KB per SM: for example 32 warps each with one coalesced 128-byte load outstanding.
+- **Measured:** vector add with 32-thread blocks hits the 16-blocks-per-SM limit, so it has 16 resident warps instead of 32. It reached 137 GB/s against 259 for every block size from 64 up (Day 1). Half the warps, half the loads in flight, half the bandwidth.
+- **When it stops helping.** Once the bytes in flight cover bandwidth × latency, extra warps only add waiting: block sizes 64 → 1024 all ran at 258–261 GB/s. The same holds for compute. When each warp has enough independent instructions (instruction-level parallelism), fewer warps suffice: kernel 5 keeps 64 independent FMAs per step in registers and ran at 2,633 GFLOP/s with only 16 warps per SM (110 registers × 256 threads → 2 blocks), 1.5× kernel 4.
+- **Occupancy is not utilization.** Kernel 3 had 100% occupancy (42 registers × 1024 threads = 43K of 64K registers, 1 block per SM). But all 32 warps belong to one block, so at every `__syncthreads()` they all wait for the next tile's global loads together, and nothing covers that latency. That is why it slowed from 947 to 834 GFLOP/s as n grew (Day 3). Kernel 4 had the same problem: 66 registers × 512 threads pushed it to 1 block per SM. Kernel 5, with 2 blocks per SM, was flat across sizes: one block computes while the other waits at its barrier.
+- **Rule of thumb from the week:** enough independent work per SM matters more than the occupancy percentage. That work can come from several blocks (to cover barriers), from many warps (to cover DRAM latency), or from many independent instructions per thread (register blocking).

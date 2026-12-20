@@ -102,7 +102,7 @@ def main():
     info = run_info("cuda")
     peak = PEAK_FP32.get(info["device"])
     if not correctness(ext, kernels):
-        sys.exit("fix the TODO(you) lines in 02_kernels/csrc/sgemm.cu before timing anything")
+        sys.exit("correctness check failed (02_kernels/csrc/sgemm.cu)")
     if args.only == "correct":
         return
 

@@ -51,13 +51,13 @@ def flash_attn_fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bo
         qi = q[:, :, q_start:q_end]                  # (B, nh, bq, d): stays "on-chip" for the whole inner loop
         q_idx = torch.arange(q_start, q_end, device=q.device)   # absolute query positions (for the causal mask)
 
-        # TODO(you): the running statistics of this Q block, shapes (B, nh, bq, 1), (B, nh, bq, 1), (B, nh, bq, d):
+        # The running statistics of this Q block, shapes (B, nh, bq, 1), (B, nh, bq, 1), (B, nh, bq, d):
         #   m = -inf everywhere (so the first K/V block always wins the max), l = 0, o = 0.
         m = torch.full((B, nh, bq, 1), float('-inf'), device=q.device, dtype=q.dtype)
         l = torch.zeros(B, nh, bq, 1, device=q.device, dtype=q.dtype)
         o = torch.zeros(B, nh, bq, d, device=q.device, dtype=q.dtype)
 
-        # TODO(you): where the inner loop stops. Non-causal: after all T keys. Causal: query i may only see keys
+        # Where the inner loop stops. Non-causal: after all T keys. Causal: query i may only see keys
         #   0..i, so no key at index >= q_end is ever needed. Stopping there is what skips the K/V blocks that
         #   are entirely in the future (about half the work).
         kv_end = q_end if causal else T
@@ -68,13 +68,13 @@ def flash_attn_fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bo
             k_idx = torch.arange(k_start, k_end, device=q.device)
             s = (qi @ kj.transpose(-2, -1)) * scale  # (B, nh, bq, bk): one score tile
 
-            # TODO(you): the causal mask, only on tiles that cross the diagonal, i.e. tiles where some key index
+            # The causal mask, only on tiles that cross the diagonal, i.e. tiles where some key index
             #   is larger than some query index (k_end - 1 > q_start). There, set s to -inf where k_idx > q_idx
             #   (broadcast q_idx[:, None] against k_idx[None, :]). Tiles fully in the past need no mask.
             if causal and k_end - 1 > q_start:
                 s = s.masked_fill(k_idx[None, :] > q_idx[:, None], float('-inf'))
 
-            # TODO(you): the online-softmax update (your Week 1 online_softmax.py, now with (B, nh) in front):
+            # The online-softmax update (as in 01_perf/online_softmax.py, now with (B, nh) in front):
             #   m_new = max(m, row max of s);  alpha = exp(m - m_new);  p = exp(s - m_new)
             #   l = alpha * l + row sum of p;  o = alpha * o + p @ vj;  m = m_new
             m_new = torch.maximum(m, s.amax(dim=-1, keepdim=True))   # (B, nh, bq, 1)
@@ -84,7 +84,7 @@ def flash_attn_fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bo
             o = alpha * o + p @ vj
             m = m_new
 
-        # TODO(you): normalize once, at the end, and store the logsumexp (the one number per row that the
+        # Normalize once, at the end, and store the logsumexp (the one number per row that the
         #   backward pass keeps):  out = o / l  and  lse = m + log(l)  (drop the last dim of size 1).
         out[:, :, q_start:q_end] = o / l
         lse[:, :, q_start:q_end] = (m + torch.log(l)).squeeze(-1)
@@ -209,7 +209,7 @@ def main():
     if not torch.cuda.is_available():
         sys.exit("needs a CUDA GPU; on the Mac run: pytest -q tests/test_flash_fwd.py")
     if not correctness():
-        sys.exit("fix the TODO(you) lines in flash_attn_fwd before measuring anything")
+        sys.exit("correctness check failed: flash_attn_fwd does not match SDPA")
     if args.only != "correct":
         sweep(args)
 

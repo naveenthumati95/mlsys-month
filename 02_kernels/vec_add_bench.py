@@ -5,7 +5,7 @@ Run from mlsys-month/ on a CUDA GPU (Colab T4):
   python 02_kernels/vec_add_bench.py                  # everything: correctness, N sweep, block sweep, 2-D
   python 02_kernels/vec_add_bench.py --only nsweep    # one part: correct | nsweep | bsweep | bias
 
-What each part answers (predictions: 02_kernels/notes.md, Day 1):
+What each part measures (analysis: 02_kernels/notes.md, Day 1):
 - correct: do the kernels match a + b and x + bias, including sizes that aren't a multiple of the block?
 - nsweep:  time vs N from 2^10 to 2^28 at block 256. Where does the fixed per-launch cost stop mattering,
            and what fraction of the 320 GB/s peak does a large add reach?
@@ -117,7 +117,7 @@ def main():
     print(f"{info['device']}: peak DRAM bandwidth {peak / 1e9:.0f} GB/s" if peak else info["device"])
 
     if not correctness(ext):
-        sys.exit("fix the TODO(you) lines in 02_kernels/csrc/vec_add.cu before timing anything")
+        sys.exit("correctness check failed (02_kernels/csrc/vec_add.cu)")
     parts = [ARGS.only] if ARGS.only else ["nsweep", "bsweep", "bias"]
     for part in parts:
         if part != "correct":

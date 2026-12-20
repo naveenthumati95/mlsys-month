@@ -1,0 +1,19 @@
+date,commit,device,torch,host,kind,impl,T,causal,extra_mib,ms
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,naive,1024,True,100.0,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,tiled,1024,True,6.45,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,sdpa,1024,True,3.0,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,naive,2048,True,394.0,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,tiled,2048,True,9.49,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,sdpa,2048,True,6.0,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,naive,4096,True,1564.0,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,tiled,4096,True,15.59,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,sdpa,4096,True,12.0,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,naive,8192,True,6232.0,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,tiled,8192,True,27.78,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,sdpa,8192,True,24.0,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,naive,16384,True,OOM,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,tiled,16384,True,52.15,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,mem,sdpa,16384,True,48.0,
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,time,naive,4096,True,,40.735
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,time,tiled,4096,True,,262.895
+2026-12-20 10:38,e8fcf23,Tesla T4,2.14.1+cu130,4c2d9d680924,time,sdpa,4096,True,,8.526

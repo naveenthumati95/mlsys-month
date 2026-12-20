@@ -11,8 +11,6 @@
 // differs. Kernels 4-5 (register blocking, after siboehm's kernels 4 and 5) use 1-D blocks of 512 and 256
 // threads; see the section marked EXTRA below.
 // Row-major: element (r, c) of an (R, C) matrix is at offset r * C + c.
-// The placeholder lines marked TODO(you) compile but give wrong answers, so the bench's correctness
-// check fails until they are filled in.
 
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
@@ -31,10 +29,10 @@ constexpr int BS = 32;  // block is BS x BS threads
 // so consecutive threadIdx.x values in a warp get consecutive ROWS (and the same column).
 
 __global__ void sgemm_k1_naive(const float* A, const float* B, float* C, int M, int N, int K) {
-    // TODO(you): row of C from the .x indices, column of C from the .y indices.
+    // Row of C from the .x indices, column of C from the .y indices.
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     int col = blockIdx.y * blockDim.y + threadIdx.y;
-    // TODO(you): bounds check on row and col; then the dot product of row `row` of A with column `col`
+    // Bounds check on row and col; then the dot product of row `row` of A with column `col`
     // of B over k = 0 .. K-1 (accumulate in a float register), and write it to C at (row, col).
     if (row < M && col < N)
     {
@@ -53,10 +51,10 @@ __global__ void sgemm_k1_naive(const float* A, const float* B, float* C, int M, 
 // so consecutive threadIdx.x values in a warp get consecutive COLUMNS (and the same row).
 
 __global__ void sgemm_k2_coalesced(const float* A, const float* B, float* C, int M, int N, int K) {
-    // TODO(you): column of C from the .x indices, row of C from the .y indices.
+    // Column of C from the .x indices, row of C from the .y indices.
     int row = blockIdx.y * blockDim.y + threadIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    // TODO(you): same bounds check, dot product and write as kernel 1.
+    // Same bounds check, dot product and write as kernel 1.
     if (row < M && col < N)
     {
         float acc = 0.0f;
@@ -87,19 +85,19 @@ __global__ void sgemm_k3_smem(const float* A, const float* B, float* C, int M, i
     float acc = 0.0f;
 
     for (int t = 0; t < K; t += BS) {  // t = first k index covered by this tile
-        // TODO(you): As[ty][tx] = element (row, t + tx) of A, or 0.0f if that element is outside A.
+        // As[ty][tx] = element (row, t + tx) of A, or 0.0f if that element is outside A.
         As[ty][tx] = (row < M && t + tx < K) ? A[row * K + t + tx] : 0.0f;
-        // TODO(you): Bs[ty][tx] = element (t + ty, col) of B, or 0.0f if that element is outside B.
+        // Bs[ty][tx] = element (t + ty, col) of B, or 0.0f if that element is outside B.
         Bs[ty][tx] = (t + ty < K && col < N) ? B[(t + ty) * N + col] : 0.0f;
-        // TODO(you): barrier, so the whole tile is loaded before anyone reads it.
+        // Barrier, so the whole tile is loaded before anyone reads it.
         __syncthreads();
-        // TODO(you): accumulate this tile's part of the dot product into acc, reading only As and Bs
+        // Accumulate this tile's part of the dot product into acc, reading only As and Bs
         // (loop over the BS positions of the tile).
         for (int i = 0; i < BS; i++)
         {
             acc += As[ty][i] * Bs[i][tx];
         }
-        // TODO(you): barrier, so nobody overwrites As/Bs with the next tile while others still read them.
+        // Barrier, so nobody overwrites As/Bs with the next tile while others still read them.
         __syncthreads();
     }
     if (row < M && col < N) {
@@ -108,7 +106,7 @@ __global__ void sgemm_k3_smem(const float* A, const float* B, float* C, int M, i
 }
 
 // ================================================================================================
-// EXTRA (optional, beyond the Week 2 plan): register blocking, after siboehm's kernels 4 and 5.
+// EXTRA: register blocking, after siboehm's kernels 4 and 5.
 //
 // Kernel 3 computes one output per thread, so every FMA needs two shared-memory reads. Kernels 4 and 5
 // keep kernel 3's loop (copy a tile of A and a tile of B into shared memory, barrier, compute, barrier)
@@ -146,11 +144,11 @@ __global__ void sgemm_k4_blocktile1d(const float* A, const float* B, float* C, i
     const int cCol = blockIdx.x * BN;  // first column of C (and of B) covered by this block
     const int tid = threadIdx.x;       // 0 .. THREADS - 1
 
-    // TODO(you): the outputs this thread owns. threadCol = its column in the C tile (0 .. BN - 1) and
+    // The outputs this thread owns. threadCol = its column in the C tile (0 .. BN - 1) and
     // threadRow = which strip of TM rows (0 .. BM / TM - 1), with consecutive tid → consecutive threadCol.
     int threadCol = tid % BN;
     int threadRow = tid / BN;
-    // TODO(you): the element of each tile this thread loads, with consecutive tid → consecutive columns.
+    // The element of each tile this thread loads, with consecutive tid → consecutive columns.
     // As is BM x BK: innerColA in 0 .. BK - 1 and innerRowA in 0 .. BM - 1.
     // Bs is BK x BN: innerColB in 0 .. BN - 1 and innerRowB in 0 .. BK - 1.
     int innerRowA = tid / BK, innerColA = tid % BK;
@@ -159,26 +157,26 @@ __global__ void sgemm_k4_blocktile1d(const float* A, const float* B, float* C, i
     float acc[TM] = {0.0f};  // this thread's TM outputs, in registers
 
     for (int t = 0; t < K; t += BK) {  // t = first k index covered by this tile
-        // TODO(you): As(innerRowA, innerColA) = element (cRow + innerRowA, t + innerColA) of A, or 0.0f outside A.
+        // As(innerRowA, innerColA) = element (cRow + innerRowA, t + innerColA) of A, or 0.0f outside A.
         As[innerRowA * BK + innerColA] =
             (cRow + innerRowA < M && t + innerColA < K) ? A[(cRow + innerRowA) * K + t + innerColA] : 0.0f;
-        // TODO(you): Bs(innerRowB, innerColB) = element (t + innerRowB, cCol + innerColB) of B, or 0.0f outside B.
+        // Bs(innerRowB, innerColB) = element (t + innerRowB, cCol + innerColB) of B, or 0.0f outside B.
         Bs[innerRowB * BN + innerColB] =
             (t + innerRowB < K && cCol + innerColB < N) ? B[(t + innerRowB) * N + cCol + innerColB] : 0.0f;
-        // TODO(you): barrier, so both tiles are complete before anyone reads them.
+        // Barrier, so both tiles are complete before anyone reads them.
         __syncthreads();
         for (int dotIdx = 0; dotIdx < BK; ++dotIdx) {
-            // TODO(you): read Bs(dotIdx, threadCol) into a register once; then for i = 0 .. TM - 1 add
+            // Read Bs(dotIdx, threadCol) into a register once; then for i = 0 .. TM - 1 add
             // As(threadRow * TM + i, dotIdx) times that register into acc[i].
             float tmpB = Bs[dotIdx * BN + threadCol];
             for (int i = 0; i < TM; ++i) {
                 acc[i] += As[(threadRow * TM + i) * BK + dotIdx] * tmpB;
             }
         }
-        // TODO(you): barrier, so nobody overwrites As/Bs with the next tile while others still read them.
+        // Barrier, so nobody overwrites As/Bs with the next tile while others still read them.
         __syncthreads();
     }
-    // TODO(you): for i = 0 .. TM - 1, write acc[i] to C at (cRow + threadRow * TM + i, cCol + threadCol),
+    // For i = 0 .. TM - 1, write acc[i] to C at (cRow + threadRow * TM + i, cCol + threadCol),
     // skipping elements outside C.
     for (int i = 0; i < TM; ++i) {
         int row = cRow + threadRow * TM + i, col = cCol + threadCol;
@@ -208,14 +206,14 @@ __global__ void sgemm_k5_blocktile2d(const float* A, const float* B, float* C, i
     const int cCol = blockIdx.x * BN;
     const int tid = threadIdx.x;  // 0 .. THREADS - 1
 
-    // TODO(you): the TM x TN block this thread owns: threadCol in 0 .. BN / TN - 1 and threadRow in
+    // The TM x TN block this thread owns: threadCol in 0 .. BN / TN - 1 and threadRow in
     // 0 .. BM / TM - 1, with consecutive tid → consecutive threadCol.
     int threadCol = tid % (BN / TN);
     int threadRow = tid / (BN / TN);
     // All THREADS threads together fill strideA full rows of As (and strideB full rows of Bs) per load step.
     constexpr int strideA = THREADS / BK;  // 32 rows of As per step → 4 steps to fill BM = 128 rows
     constexpr int strideB = THREADS / BN;  // 2 rows of Bs per step → 4 steps to fill BK = 8 rows
-    // TODO(you): the element this thread loads in the FIRST load step of each tile, with consecutive tid →
+    // The element this thread loads in the FIRST load step of each tile, with consecutive tid →
     // consecutive columns. As: innerColA in 0 .. BK - 1, innerRowA in 0 .. strideA - 1.
     // Bs: innerColB in 0 .. BN - 1, innerRowB in 0 .. strideB - 1.
     int innerRowA = tid / BK, innerColA = tid % BK;
@@ -227,35 +225,35 @@ __global__ void sgemm_k5_blocktile2d(const float* A, const float* B, float* C, i
 
     for (int t = 0; t < K; t += BK) {
         for (int off = 0; off < BM; off += strideA) {
-            // TODO(you): As(innerRowA + off, innerColA) = element (cRow + innerRowA + off, t + innerColA) of A,
+            // As(innerRowA + off, innerColA) = element (cRow + innerRowA + off, t + innerColA) of A,
             // or 0.0f outside A.
             int r = cRow + innerRowA + off, c = t + innerColA;
             As[(innerRowA + off) * BK + innerColA] = (r < M && c < K) ? A[r * K + c] : 0.0f;
         }
         for (int off = 0; off < BK; off += strideB) {
-            // TODO(you): Bs(innerRowB + off, innerColB) = element (t + innerRowB + off, cCol + innerColB) of B,
+            // Bs(innerRowB + off, innerColB) = element (t + innerRowB + off, cCol + innerColB) of B,
             // or 0.0f outside B.
             int r = t + innerRowB + off, c = cCol + innerColB;
             Bs[(innerRowB + off) * BN + innerColB] = (r < K && c < N) ? B[r * N + c] : 0.0f;
         }
-        // TODO(you): barrier.
+        // Barrier.
         __syncthreads();
         for (int dotIdx = 0; dotIdx < BK; ++dotIdx) {
-            // TODO(you): regM[i] = As(threadRow * TM + i, dotIdx) for i = 0 .. TM - 1, and
+            // RegM[i] = As(threadRow * TM + i, dotIdx) for i = 0 .. TM - 1, and
             // regN[j] = Bs(dotIdx, threadCol * TN + j) for j = 0 .. TN - 1.
             for (int i = 0; i < TM; ++i) regM[i] = As[(threadRow * TM + i) * BK + dotIdx];
             for (int j = 0; j < TN; ++j) regN[j] = Bs[dotIdx * BN + threadCol * TN + j];
-            // TODO(you): acc[i * TN + j] += regM[i] * regN[j] for every i, j (TM x TN FMAs, no shared reads).
+            // Acc[i * TN + j] += regM[i] * regN[j] for every i, j (TM x TN FMAs, no shared reads).
             for (int i = 0; i < TM; ++i) {
                 for (int j = 0; j < TN; ++j) {
                     acc[i * TN + j] += regM[i] * regN[j];
                 }
             }
         }
-        // TODO(you): barrier.
+        // Barrier.
         __syncthreads();
     }
-    // TODO(you): write acc[i * TN + j] to C at (cRow + threadRow * TM + i, cCol + threadCol * TN + j) for
+    // Write acc[i * TN + j] to C at (cRow + threadRow * TM + i, cCol + threadCol * TN + j) for
     // every i, j, skipping elements outside C.
     for (int i = 0; i < TM; ++i) {
         for (int j = 0; j < TN; ++j) {

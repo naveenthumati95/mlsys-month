@@ -36,16 +36,16 @@ def softmax_kernel(out_ptr, in_ptr, in_row_stride, out_row_stride, n_cols, BLOCK
     row_out = out_ptr + row * out_row_stride
 
     offs = tl.arange(0, BLOCK_SIZE)          # column offsets 0 .. BLOCK_SIZE-1 within the row
-    # TODO(you): mask that is True for the offsets that are real columns of the row.
+    # Mask that is True for the offsets that are real columns of the row.
     mask = offs < n_cols
-    # TODO(you): masked load of the row (tl.load with mask= and other=); masked-out lanes get -inf.
+    # Masked load of the row (tl.load with mask= and other=); masked-out lanes get -inf.
     x = tl.load(row_in + offs, mask=mask, other=-float('inf'))
-    # TODO(you): numerically stable softmax of x: subtract the row max (tl.max), exp (tl.exp),
+    # Numerically stable softmax of x: subtract the row max (tl.max), exp (tl.exp),
     # sum (tl.sum), divide.
     x = x - tl.max(x, axis=0)
     num = tl.exp(x)
     y = num / tl.sum(num, axis=0)
-    # TODO(you): masked store of y to row_out + offs (the mask above).
+    # Masked store of y to row_out + offs (the mask above).
     tl.store(row_out + offs, y, mask=mask)
 
 
@@ -150,7 +150,7 @@ def main():
     p.add_argument("--plot", default="02_kernels/results/softmax.png")
     args = p.parse_args()
     if not correctness():
-        sys.exit("fix the TODO(you) lines in softmax_kernel before timing anything")
+        sys.exit("correctness check failed (softmax_kernel)")
     if args.only != "correct":
         sweep(args)
 

@@ -3,8 +3,6 @@
 //
 // Each host function below allocates the output, picks the launch configuration, launches the kernel
 // on PyTorch's current CUDA stream, and checks the launch for errors.
-// The placeholder lines marked TODO(you) compile but give wrong answers, so the bench's correctness
-// check fails until they are filled in.
 
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
@@ -21,9 +19,9 @@ inline unsigned int cdiv(unsigned int a, unsigned int b) { return (a + b - 1) / 
 // 1-D: c[i] = a[i] + b[i] for i in [0, n). One thread per element.
 
 __global__ void vec_add_kernel(const float* a, const float* b, float* c, int n) {
-    // TODO(you): this thread's global index, from blockIdx.x, blockDim.x and threadIdx.x.
+    // This thread's global index, from blockIdx.x, blockDim.x and threadIdx.x.
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    // TODO(you): bounds check, so the threads past the end of the array (in the last block) do nothing.
+    // Bounds check, so the threads past the end of the array (in the last block) do nothing.
     if (i < n) {
         c[i] = a[i] + b[i];
     }
@@ -37,7 +35,7 @@ torch::Tensor vec_add(torch::Tensor a, torch::Tensor b, int64_t block_size) {
     TORCH_CHECK(block_size >= 1 && block_size <= 1024, "block_size must be in [1, 1024]");
     auto c = torch::empty_like(a);
     int n = a.numel();
-    // TODO(you): number of blocks so that blocks * block_size >= n (use cdiv above).
+    // Number of blocks so that blocks * block_size >= n (use cdiv above).
     unsigned int blocks = cdiv(n, block_size);
     vec_add_kernel<<<blocks, block_size, 0, c10::cuda::getCurrentCUDAStream()>>>(
         a.data_ptr<float>(), b.data_ptr<float>(), c.data_ptr<float>(), n);
@@ -50,10 +48,10 @@ torch::Tensor vec_add(torch::Tensor a, torch::Tensor b, int64_t block_size) {
 // One thread per element. Block = (block_x, block_y) threads: x runs along columns, y along rows.
 
 __global__ void row_bias_add_kernel(const float* x, const float* bias, float* y, int M, int N) {
-    // TODO(you): this thread's column (from the .x indices) and row (from the .y indices).
+    // This thread's column (from the .x indices) and row (from the .y indices).
     int col = blockIdx.x * blockDim.x + threadIdx.x;
     int row = blockIdx.y * blockDim.y + threadIdx.y;
-    // TODO(you): bounds check on both row and col, and the row-major offset of element (row, col).
+    // Bounds check on both row and col, and the row-major offset of element (row, col).
     if (row < M && col < N) {
         int idx = row * N + col;
         y[idx] = x[idx] + bias[col];
@@ -69,7 +67,7 @@ torch::Tensor row_bias_add(torch::Tensor x, torch::Tensor bias, int64_t block_x,
     auto y = torch::empty_like(x);
     int M = x.size(0), N = x.size(1);
     dim3 block(block_x, block_y);
-    // TODO(you): a 2-D grid with enough blocks along x to cover N columns and along y to cover M rows.
+    // A 2-D grid with enough blocks along x to cover N columns and along y to cover M rows.
     dim3 grid(cdiv(N, block_x), cdiv(M, block_y));
     row_bias_add_kernel<<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
         x.data_ptr<float>(), bias.data_ptr<float>(), y.data_ptr<float>(), M, N);

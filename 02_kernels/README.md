@@ -1,8 +1,11 @@
 # 02_kernels: the GPU execution model, kernels, and FlashAttention
 
-Hand-written CUDA kernels (vector add → SGEMM 1–3), a Triton fused softmax, and a tiled FlashAttention forward in plain PyTorch, each predicted from first principles before being measured on a T4.
+Hand-written CUDA kernels (vector add → SGEMM kernels 1–5), a Triton fused softmax, and a tiled FlashAttention forward in plain PyTorch, each predicted from first principles before being measured on a T4.
 
-**Headline:** *(filled in at the end of the week: tiled FlashAttention peak memory vs naive at T = 8k; SGEMM kernel 3 as % of cuBLAS on the T4)*
+**Headline (Tesla T4):**
+- **Tiled FlashAttention forward** (plain PyTorch, FA2 loop order, online softmax, causal block skipping): **27.8 MiB of extra memory at T = 8k vs 6.1 GiB for naive attention (224× less)**, and it still runs at T = 16k, where naive attention runs out of memory. Exact: allclose vs `scaled_dot_product_attention`.
+- **SGEMM from scratch:** shared-memory tiling (kernel 3) reaches 834 GFLOP/s = 22% of cuBLAS at n = 4096. Register blocking (kernel 5) reaches **2,633 GFLOP/s = 63% of cuBLAS**, 42× the naive kernel.
+- **Fused softmax in Triton:** ~230 GB/s (72% of DRAM peak), 3.9× faster than the unfused PyTorch ops, and on par with `torch.compile`.
 
 ## How to run
 Everything CUDA runs on a T4 through [`colab.ipynb`](colab.ipynb): run the setup cells, then the cells for the day. Locally (no NVIDIA GPU) only the pure-PyTorch parts run.
@@ -93,6 +96,25 @@ Effective GB/s = 2·M·N·4 bytes (read x once, write y once) ÷ GPU time (CUDA 
 
 The fused kernel loads each row once into registers, does max, exp, sum and divide there, and writes once: 8MN bytes. The naive version runs five kernels that each read the full tensor and three that write it: 32MN + 16M bytes, so it is ~4× slower at every size. The Triton kernel stays at ~230 GB/s (72% of 320) up to N = 16384. `torch.compile` generates an equally good kernel. `torch.softmax` falls 27% behind at N = 16384, where a 64 KB row no longer fits in shared memory and its kernel reads the row more than once.
 
+### Tiled FlashAttention forward vs naive attention and SDPA (fp32, B = 1, 12 heads, d = 64, causal, Dec 20, one session)
+![Attention forward memory vs T](results/flash_mem.png)
+
+Extra memory = peak allocated during one forward minus what was allocated before it (q, k, v excluded, output included). Time = GPU time per forward (CUDA events, L2 flushed, median).
+
+| T | naive (MiB) | tiled (MiB) | SDPA (MiB) | naive / tiled |
+|---|---|---|---|---|
+| 1,024 | 100 | 6.45 | 3.0 | 16× |
+| 2,048 | 394 | 9.49 | 6.0 | 42× |
+| 4,096 | 1,564 | 15.6 | 12.0 | 100× |
+| 8,192 | 6,232 | 27.8 | 24.0 | **224×** |
+| 16,384 | OOM | 52.2 | 48.0 | — |
+
+| time per forward, T = 4096 | naive | tiled | SDPA |
+|---|---|---|---|
+| ms | 40.7 | 262.9 | 8.5 |
+
+Naive attention materializes the (12, T, T) score matrix and its softmax: 98·T² bytes, 4× per doubling of T, out of memory at 16k. The tiled forward keeps only m, ℓ and an un-normalized output per Q block of 128 rows plus one 128 × 128 score tile, so its extra memory is the output (3 KiB per token) plus a constant ~3.4 MiB. SDPA's is exactly the output. The tiled version is slow on purpose: its two loops are Python loops of small PyTorch ops (528 inner iterations × ~18 calls at T = 4096), so it is bound by per-call CPU cost. It shows the algorithm and the memory, and SDPA shows the speed the same algorithm reaches inside one kernel. Correctness: `tests/test_flash_fwd.py` (CPU: T not a multiple of the block size, block_q ≠ block_k, logsumexp, huge scores) and allclose vs SDPA on the T4.
+
 ## Gotchas
 - Kernel launches are asynchronous: time with CUDA events or a synchronized wall-clock window, never `time.time()` around a single call.
 - The first `load_inline` build in a fresh Colab session takes 1–3 minutes; later runs reuse the cached build until the `.cu` file changes.
@@ -103,3 +125,4 @@ The fused kernel loads each row once into registers, does max, exp, sum and divi
 - Register counts depend on the compiler: nvcc gave 52 registers/thread for the naive SGEMM. With 1024-thread blocks, more than 64 registers/thread would make the launch fail.
 - Unrolling costs registers: nvcc most likely unrolls kernel 4's inner loops and preloads shared-memory values, giving 66 registers/thread instead of the ~40 the code suggests. With 512-thread blocks that drops it from 2 blocks/SM to 1 (registers are allocated per warp in chunks of 256). Read the `[ptxas]` line before reasoning about occupancy.
 - Triton launches cost more CPU time than PyTorch's built-in ops (~11 µs vs ~4 µs here). For kernels that run only a few tens of µs (softmax at N = 256: 48 µs), that overhead shows up in the event-timed GPU time and lowers the measured bandwidth.
+- A Python loop of small PyTorch ops is bound by CPU cost per call, not by the GPU: the tiled attention forward spends ~500 µs per inner iteration on Colab for ~70–100 µs of GPU work (~28 µs per PyTorch call). Event-based GPU timing includes those gaps.
