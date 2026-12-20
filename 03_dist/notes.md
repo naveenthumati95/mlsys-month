@@ -24,16 +24,16 @@ Setup for every card: **GPT-2 small, `GPTConfig(vocab_size=50304)`, fp32 weights
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | `wte`: V × C | |
-| b | `wpe`: block_size × C | |
-| c | one block: its two LayerNorms + its four Linears | |
-| d | all 12 blocks | |
-| e | `ln_f` | |
-| f | total = a + b + d + e | |
+| a | `wte`: V × C | 38,633,472 = 38.63M |
+| b | `wpe`: block_size × C | 786,432 = 0.79M |
+| c | one block: its two LayerNorms + its four Linears | 2C + 3C^2 + 3C + C^2 + C + 2C + 4C^2 + 4C + 4C^2 + C = 12C^2 + 13C = 7,087,872 = 7.09M |
+| d | all 12 blocks | 85,054,464 = 85.05M |
+| e | `ln_f` | 2C = 1,536 |
+| f | total = a + b + d + e | 124,475,904 |
 
-> ✏️ **Prediction (total):**
+> ✏️ **Prediction (total):** 124.48M
 >
-> ✏️ **Biggest single part, and its share of the total:**
+> ✏️ **Biggest single part, and its share of the total:** wte: nearly 31%
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -66,18 +66,18 @@ A Linear from n_in to n_out has n_in·n_out weights + n_out biases. The total is
 **Work it out.**
 | step | what to compute | ✏️ MiB |
 |---|---|---|
-| a | weights: N × 4 bytes | |
-| b | buffers: 12 masks | |
-| c | gradients: one fp32 copy of the weights | |
-| d | AdamW state: m + v | |
-| e | moment (1) = | |
-| f | moment (2) = | |
-| g | moment (3) = | |
-| h | moment (4) = | |
+| a | weights: N × 4 bytes | 474.21 MiB |
+| b | buffers: 12 masks | 48 MiB |
+| c | gradients: one fp32 copy of the weights | 474.21 MiB |
+| d | AdamW state: m + v | N x (4 + 4) = 948.42 MiB |
+| e | moment (1) = | a + b = 522.21 MiB |
+| f | moment (2) = | a + b + c = 996.42 MiB |
+| g | moment (3) = | a + b + c + d = 1944.84 MiB |
+| h | moment (4) = | a + b + d = 1470.63 MiB |
 
-> ✏️ **Prediction (moments 1 / 2 / 3 / 4, MiB):**
+> ✏️ **Prediction (moments 1 / 2 / 3 / 4, MiB):** 522.21, 996.42, 1944.84 and 1470.63 MiB respectively.
 >
-> ✏️ **Why moment 4 is bigger than moment 1, in one line:**
+> ✏️ **Why moment 4 is bigger than moment 1, in one line:** Because of the AdamW state (lazy initialization / allocation).
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -101,11 +101,11 @@ Moment (3) is the only one with weights, grads *and* Adam state all alive at onc
 **Work it out.**
 | step | what to compute | ✏️ MiB |
 |---|---|---|
-| a | allocated (P2 moment 4) | |
-| b | reserved ≈ ? (what did the peak leave behind in the cache?) | |
-| c | nvidia-smi ≈ reserved + ? | |
+| a | allocated (P2 moment 4) | 1470.63 MiB |
+| b | reserved ≈ ? (what did the peak leave behind in the cache?) | nearly the step's peak |
+| c | nvidia-smi ≈ reserved + ? | CUDA context (roughly 300-500 MiB) |
 
-> ✏️ **Prediction (smallest → largest, with rough gaps):**
+> ✏️ **Prediction (smallest → largest, with rough gaps):** allocated, reserved (lot higher), nvidia-smi (roughly 300-500 MiB more than reserved).
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 

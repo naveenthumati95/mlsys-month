@@ -25,7 +25,12 @@ def count_params(cfg: GPTConfig) -> dict[str, int]:
              lm_head is tied to wte, so it adds nothing.
     Done when: pytest -q tests/test_memcalc.py -k count
     """
-    raise NotImplementedError
+    wte = cfg.vocab_size * cfg.n_embd # (V, C) embedding
+    wpe = cfg.block_size * cfg.n_embd # (T, C) embedding
+    blocks = cfg.n_layer * (2 * cfg.n_embd + (4 * cfg.n_embd ** 2 + 4 * cfg.n_embd) + 2 * cfg.n_embd + (8 * cfg.n_embd ** 2 + 5 * cfg.n_embd)) # ln_1 + attn ((C,3C) and (C,C) proj) + ln_2 + mlp ((C,4C) and (4C,C))
+    ln_f = 2 * cfg.n_embd
+    total = wte + wpe + blocks + ln_f
+    return {"wte" : wte, "wpe" : wpe, "blocks" : blocks, "ln_f" : ln_f, "total" : total} 
 
 
 def static_memory(cfg: GPTConfig, *, param_bytes: int = 4, grad_bytes: int = 4,
@@ -44,7 +49,14 @@ def static_memory(cfg: GPTConfig, *, param_bytes: int = 4, grad_bytes: int = 4,
              weights' dtype.
     Done when: pytest -q tests/test_memcalc.py -k static
     """
-    raise NotImplementedError
+    cnt = count_params(cfg)
+    weights = cnt["total"] * param_bytes
+    grads = cnt["total"] * grad_bytes
+    optim = cnt["total"] * optim_states * optim_bytes
+    master = cnt["total"] * master_bytes
+    buffers = cfg.n_layer * cfg.block_size * cfg.block_size * param_bytes
+    total = weights + grads + optim + buffers + master
+    return {"weights" : weights, "grads" : grads, "optim" : optim, "master" : master, "buffers" : buffers, "total" : total}
 
 
 def report(d: dict[str, int], title: str = "") -> str:
