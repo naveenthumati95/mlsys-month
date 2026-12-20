@@ -41,7 +41,7 @@ A Linear from n_in to n_out has n_in·n_out weights + n_out biases. The total is
 
 </details>
 
-**After running:** measured (`count_params` vs the real model) **…** · ✏️ hit or miss:
+**After running:** measured (`count_params` vs the real model) **124,475,904, all 11 tests pass** · ✏️ hit or miss:
 
 ---
 
@@ -85,7 +85,7 @@ Moment (3) is the only one with weights, grads *and* Adam state all alive at onc
 
 </details>
 
-**After running:** measured **…** · ✏️ hit or miss:
+**After running:** measured **526.7 / 1,812.9 / 2,771.5 / 2,287.7 MiB** as recorded. The last three include **786.0 MiB of step-1 logits that `mem_probe.py` kept alive by mistake** (`_, loss = model(x, y)`: the `_` variable holds the (4, 1024, 50304) fp32 logits until the next forward; the snapshot attributes exactly 786.0 MiB to `lm_head`). Without them: **526.7 / 1,026.9 / 1,985.5 / 1,501.7 MiB**. The rest of the gap (~30 MiB) is two cuBLAS workspaces (8.1 MiB each, one for the forward thread and one for autograd's backward thread, created at the first matmul) and ~13 MiB of allocator rounding (2,274.8 MiB requested vs 2,287.7 MiB in blocks at the end). Adam state measured 958.7 MiB in blocks for 949.7 requested · ✏️ hit or miss:
 
 ---
 
@@ -113,17 +113,17 @@ Reserved never goes down on its own after a peak (only `torch.cuda.empty_cache()
 
 </details>
 
-**After running:** measured allocated **…** · reserved **…** · device used **…** · ✏️ hit or miss:
+**After running:** measured allocated **2,287.7** (1,501.7 without the stale logits) · reserved **10,012.0** (step 2 peak was 9,292.0) · device used **10,150.9 MiB**, so the context was only **~139 MiB** · ✏️ hit or miss:
 
 ---
 
 ### Measured (Colab T4, one session)
 | quantity | predicted | measured |
 |---|---|---|
-| parameters (P1) | | |
-| init / backward / step / zero_grad, MiB (P2) | | |
-| step 1 and step 2 peak allocated, MiB | — (Day 2 predicts this) | |
-| allocated / reserved / device used at the end, MiB (P3) | | |
+| parameters (P1) | 124,475,904 | 124,475,904 (tests pass) |
+| init / backward / step / zero_grad, MiB (P2) | 522.2 / 996.4 / 1,944.8 / 1,470.6 | 526.7 / 1,026.9 / 1,985.5 / 1,501.7 (without the 786.0 MiB of stale logits; raw: 526.7 / 1,812.9 / 2,771.5 / 2,287.7) |
+| step 1 and step 2 peak allocated, MiB | — (Day 2 predicts this) | 8,323.7 and 9,292.0 (+968 = the Adam state that exists from step 2 on) |
+| allocated / reserved / device used at the end, MiB (P3) | allocated ≪ reserved ≈ peak < nvidia-smi (+300–500) | 2,287.7 ≪ 10,012.0 < 10,150.9 (+139) |
 
 ### Questions (closed book first, then check)
 

@@ -139,8 +139,9 @@ def main():
         x = torch.randint(0, args.vocab, (args.B, args.T), generator=g).to(device)
         y = torch.randint(0, args.vocab, (args.B, args.T), generator=g).to(device)
         probe.reset_peak()
-        _, loss = model(x, y)
+        logits, loss = model(x, y)
         record("forward", step)
+        del logits                     # don't let a variable keep the (B, T, V) logits alive into backward and beyond
         loss.backward()
         del loss                       # the loss scalar holds nothing big, but drop it so the rows are clean
         record("backward", step)

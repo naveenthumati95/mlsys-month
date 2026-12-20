@@ -1,0 +1,10 @@
+date,commit,device,torch,host,B,T,vocab,attn,step,phase,allocated_mib,reserved_mib,predicted_mib,step_peak_mib,device_used_mib
+2026-12-20 18:35,a40eeaf,Tesla T4,2.14.1+cu130,71489eabbe18,4,1024,50304,manual,0,init,526.7,550.0,522.8,,
+2026-12-20 18:35,a40eeaf,Tesla T4,2.14.1+cu130,71489eabbe18,4,1024,50304,manual,1,forward,6751.7,6866.0,,,
+2026-12-20 18:35,a40eeaf,Tesla T4,2.14.1+cu130,71489eabbe18,4,1024,50304,manual,1,backward,1812.9,8438.0,997.7,,
+2026-12-20 18:35,a40eeaf,Tesla T4,2.14.1+cu130,71489eabbe18,4,1024,50304,manual,1,step,2771.5,8438.0,1947.4,,
+2026-12-20 18:35,a40eeaf,Tesla T4,2.14.1+cu130,71489eabbe18,4,1024,50304,manual,1,zero_grad,2287.7,8438.0,1472.5,8323.7,
+2026-12-20 18:35,a40eeaf,Tesla T4,2.14.1+cu130,71489eabbe18,4,1024,50304,manual,2,forward,7720.0,9226.0,,,
+2026-12-20 18:35,a40eeaf,Tesla T4,2.14.1+cu130,71489eabbe18,4,1024,50304,manual,2,backward,2768.5,10012.0,997.7,,
+2026-12-20 18:35,a40eeaf,Tesla T4,2.14.1+cu130,71489eabbe18,4,1024,50304,manual,2,step,2768.5,10012.0,1947.4,,
+2026-12-20 18:35,a40eeaf,Tesla T4,2.14.1+cu130,71489eabbe18,4,1024,50304,manual,2,zero_grad,2287.7,10012.0,1472.5,9292.0,10150.9

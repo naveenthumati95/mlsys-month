@@ -12,13 +12,18 @@ Days 1–2 run on one T4 through [`colab.ipynb`](colab.ipynb) (run the setup cel
 
 ## Results (Tesla T4)
 
-### Static memory, GPT-2 small, fp32 + AdamW (Day 1)
+### Static memory, GPT-2 small, fp32 + AdamW (Day 1, Dec 20, B = 4, T = 1024, MiB of `memory_allocated`)
+Prediction from `static_memory` (124,475,904 params × 16 B + 48 MiB of causal-mask buffers). The ~30 MiB above the prediction from backward on is two 8.1 MiB cuBLAS workspaces plus allocator rounding.
+
 | phase | predicted MiB | measured MiB |
 |---|---|---|
-| init | | |
-| after backward (step 1) | | |
-| after optimizer step (step 1) | | |
-| after zero_grad (step 2) | | |
-| step peak (step 1 / step 2) | — | |
+| init | 522.8 | 526.7 |
+| after backward (step 1) | 997.7 | 1,026.9 |
+| after optimizer step (step 1) | 1,947.4 | 1,985.5 |
+| after zero_grad (step 2) | 1,472.5 | 1,501.7 |
+| step peak (step 1 / step 2) | — | 8,323.7 / 9,292.0 |
 
 ## Gotchas
+- **A throwaway variable can hold GBs.** `_, loss = model(x, y)` keeps the logits ((4, 1024, 50304) fp32 = 786 MiB) alive until the next forward. The Dec 20 run had this bug; the measured column above subtracts it (raw values: 1,812.9 / 2,771.5 / 2,287.7 MiB). `mem_probe.py` now deletes the logits.
+- **cuBLAS workspaces count as allocated memory**: 8.1 MiB per thread that runs a matmul (the forward thread and autograd's backward thread), created at the first matmul.
+- **`memory_reserved` stays at the peak.** After step 2, 2.3 GB of live tensors sat in 10.0 GB reserved; nvidia-smi showed only ~139 MiB more (the CUDA context, smaller than expected thanks to lazy module loading).
