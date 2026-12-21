@@ -3,6 +3,7 @@ GPT-2 (124M) in one file.
 
 Defaults reproduce GPT-2 exactly (hand-written attention, vocab 50257), so the HF parity test holds.
 Speedup-ladder switches live in GPTConfig: attn_impl="sdpa" (rung R4) and vocab_size=50304 (rung R5).
+Week 3: act_ckpt="attn" (recompute only the attention core in backward) or "full" (recompute every block).
 Precision, torch.compile and the optimizer are applied by the harness (01_perf/bench.py), not here.
 
 Module names deliberately match HuggingFace's GPT2LMHeadModel state_dict keys
@@ -25,6 +26,7 @@ class GPTConfig:
     n_head: int = 12
     n_embd: int = 768
     attn_impl: str = "manual"  # "manual" = hand-written attention; "sdpa" = F.scaled_dot_product_attention (R4)
+    act_ckpt: str = "none"     # activation recomputation: "none" | "attn" (attention core only) | "full" (whole blocks)
 
 
 class CausalSelfAttention(nn.Module):
@@ -40,6 +42,8 @@ class CausalSelfAttention(nn.Module):
         self.n_embd = config.n_embd
         assert config.attn_impl in ("manual", "sdpa"), config.attn_impl
         self.attn_impl = config.attn_impl
+        assert config.act_ckpt in ("none", "attn", "full"), config.act_ckpt
+        self.act_ckpt = config.act_ckpt
         # Causal mask, (block_size, block_size), broadcast over (B, nh, T, T). persistent=False keeps it
         # out of state_dict(), so the keys line up with HF's parameter keys.
         self.register_buffer('causal_mask', torch.tril(torch.ones(config.block_size, config.block_size)), persistent=False)
@@ -67,6 +71,23 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, nh, hs).transpose(1, 2)
         v = v.view(B, T, nh, hs).transpose(1, 2)
         assert q.shape == k.shape == v.shape == (B, nh, T, hs), q.shape
+        # TODO(you) act_ckpt == "attn": run the attention core (self._attn_core) under activation checkpointing,
+        #   so the tensors it creates are not kept for backward but recomputed during it.
+        #   Done when: pytest -q tests/test_act_ckpt.py
+        y = self._attn_core(q, k, v)
+        assert y.shape == (B, nh, T, hs), y.shape          # both branches return heads on dim 1
+        y = y.transpose(1, 2).contiguous().view(B, T, C)   # re-assemble heads: (B, T, nh, hs) -> (B, T, C)
+        assert y.shape == (B, T, C), y.shape
+        y = self.c_proj(y)
+        assert y.shape == (B, T, C), y.shape
+        return y
+
+    def _attn_core(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """
+        The attention core: (B, nh, T, hs) q, k, v -> y (B, nh, T, hs). Everything in here that depends on T²
+        (scores, mask, softmax) lives only inside this function, which is what act_ckpt="attn" recomputes.
+        """
+        B, nh, T, hs = q.shape
         if self.attn_impl == "sdpa":
             # R4: one fused, tiled kernel (flash on sm80+, memory-efficient on the T4, math fallback elsewhere).
             # Same math as the manual branch: default scale is hs**-0.5 and is_causal applies the causal mask,
@@ -80,11 +101,6 @@ class CausalSelfAttention(nn.Module):
             att = att.masked_fill(mask == 0, float('-inf'))
             att = att.softmax(dim=-1)
             y = att @ v
-        assert y.shape == (B, nh, T, hs), y.shape          # both branches return heads on dim 1
-        y = y.transpose(1, 2).contiguous().view(B, T, C)   # re-assemble heads: (B, T, nh, hs) -> (B, T, C)
-        assert y.shape == (B, T, C), y.shape
-        y = self.c_proj(y)
-        assert y.shape == (B, T, C), y.shape
         return y
 
 class MLP(nn.Module):
@@ -169,6 +185,9 @@ class GPT(nn.Module):
         pos_emb = self.transformer['wpe'](torch.arange(T, device=idx.device))
         x = pos_emb + tok_emb
         for block in self.transformer['h']:
+            # TODO(you) act_ckpt == "full": run each block under activation checkpointing, so only the block's
+            #   input is kept for backward and everything inside it is recomputed during backward.
+            #   Done when: pytest -q tests/test_act_ckpt.py
             x = block(x)
         x = self.transformer['ln_f'](x)
         logits = self.lm_head(x)

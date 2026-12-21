@@ -173,3 +173,197 @@ Open `results/mem_snapshot.pickle` in https://pytorch.org/memory_viz ("Active Me
 
 **Check against:** your snapshot; the timeline of one step in the HF blog *Visualize and understand GPU memory in PyTorch*.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+## Day 2: activation memory and recomputation (A) → collectives and the ring (B)
+
+Code: `mlsys/memcalc.py` (`activation_memory`), `mlsys/gpt.py` (`GPTConfig.act_ckpt`: `"attn"` recomputes the attention core `_attn_core`, `"full"` recomputes whole blocks), `03_dist/ckpt_bench.py` (none / attn / full × manual / sdpa on the T4), `03_dist/ring_allreduce.py` (ring all-reduce from `isend` / `irecv`), `mlsys/dist.py`, `tests/test_act_ckpt.py`, `tests/test_ring.py`.
+Setup for P1–P3: **GPT-2 small (vocab 50,304), fp32, AdamW, B = 4, T = 1024, Colab T4, no dropout.** 1 MiB = 2²⁰ bytes.
+
+### Predictions (before running anything)
+
+#### P1 · Activation bytes per block for your model ⏱ 15 min
+
+**Question.** For one GPT-2 block at B = 4, T = 1024, fp32, manual attention, no dropout: how many MiB does autograd save for backward? And for all 12 blocks?
+
+**Given.**
+- C = 768, nh = 12, fp32 = 4 bytes. Write sizes in units of **B·T·C** (one (B, T, C) tensor = 12 MiB here) and **B·nh·T²** (one score-sized tensor = 192 MiB here).
+- What each op's backward needs:
+
+| op (in order) | what its backward needs | ✏️ new elements saved |
+|---|---|---|
+| `ln_1(x)` | its input x (+ two tiny per-row stats: ignore) | |
+| `c_attn(·)` | its input | |
+| `q @ kᵀ` | q and k. They are views of the qkv output, so the **whole** qkv tensor stays alive | |
+| `* scale`, `masked_fill` | `* scale`: nothing. `masked_fill`: the bool mask `mask == 0`, (T, T) bytes, tiny: ignore | 0 |
+| `softmax` | its output | |
+| `att @ v` | att (the softmax output, already counted) and v (already alive inside qkv) | |
+| `c_proj(y)` | its input y (a new contiguous copy of the heads) | |
+| `ln_2`, `c_fc` | their inputs | |
+| `gelu` | its input (the c_fc output, (B, T, 4C)) | |
+| `mlp.c_proj` | its input (the gelu output, (B, T, 4C)) | |
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | add up the column above: ? × B·T·C + ? × B·nh·T² | |
+| b | bytes per block (× 4 bytes), in MiB | |
+| c | all 12 blocks, in MiB | |
+| d | Korthikanti's per-layer formula is s·b·h·(34 + 5·a·s/h) bytes for fp16 **with** dropout. His dropout terms are one a·s²·b mask (1 byte), the dropout output 2·a·s²·b, and two s·b·h masks (1 byte each). Drop them, double for fp32, and write it as s·b·h·(X + Y·a·s/h): X = ?, Y = ? Same as your a? | |
+
+> ✏️ **Prediction (one block / 12 blocks, MiB):**
+>
+> ✏️ **Which of the two kinds of terms is bigger at T = 1024, in one line:**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+The linear-in-T part comes to 16·B·T·C elements per block. Only one row is (T, T)-sized.
+
+</details>
+
+**After running:** measured **…** · ✏️ hit or miss:
+
+---
+
+#### P2 · Peak memory and step time with full recomputation ⏱ 10 min
+
+**Question.** With `act_ckpt="full"` (each block runs under `checkpoint`), what are the saved activations and the peak memory (MiB), and the step time (ms)? Compare with `act_ckpt="none"`.
+
+**Given.**
+- Day 1, measured on this T4 with manual attention and no checkpointing: step peak 8,324 MiB (step 1) and 9,292 MiB (step 2, Adam state alive). Both include the 786 MiB logits that `mem_probe.py` held during backward; `ckpt_bench.py` drops them, so its `"none"` row should peak ~786 MiB lower. Static memory before a step-2 forward = weights + buffers + Adam = 1,472.5 MiB.
+- Your P1 per-block number.
+- After the last block: `ln_f` keeps its input, `lm_head` keeps its input (each (B, T, C)), and cross-entropy keeps its log-softmax, which is the size of the logits, (B, T, V) fp32 = 786 MiB.
+- Day 1 Q3: the peak is at the start of backward, where two more logits-sized gradient buffers (2 × 786 MiB) appear.
+- Week 1 R0 step time on a T4 (fp32 eager, manual attention): ~1,200 ms. Forward ≈ 1/3 of forward + backward. The 12 blocks are about 70–75% of the forward FLOPs; the LM head is most of the rest.
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | kept per block with full recomputation (only its input) × 12, in MiB | |
+| b | the after-last-block part (ln_f + lm_head inputs + log-softmax), in MiB | |
+| c | saved activations = a + b | |
+| d | peak ≈ static (1,472.5) + grads that already exist + c + one block's activations while it is recomputed (P1) + the 2 × 786 MiB gradient buffers | |
+| e | extra time = one more forward of the 12 blocks only, in ms; step time | |
+
+> ✏️ **Prediction (saved MiB / peak MiB / ms per step):**
+>
+> ✏️ **What is the biggest thing left in memory once the blocks are checkpointed, in one line:**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+At the very start of backward no gradient exists yet, so step d's "grads that already exist" is about 0. Compare b with a: the LM head now dominates.
+
+</details>
+
+**After running:** measured **…** · ✏️ hit or miss:
+
+---
+
+#### P3 · Selective recomputation: which trade is better? ⏱ 5 min
+
+**Question.** With `act_ckpt="attn"` (recompute only `q@kᵀ → softmax → @v`), how many MiB do you save compared with `"none"`, and how many ms do you pay? Which gives more MiB saved per ms of extra time, `"attn"` or `"full"`?
+
+**Given.**
+- Your P1 table: the softmax-output row is what `"attn"` stops saving (q, k, v are the core's inputs, so they stay).
+- The attention core does 2 · 2 · B · nh · T² · d FLOPs (d = 64) plus a softmax pass over B·nh·T² elements. The T4 reaches ~4 TFLOP/s in fp32 matmuls and ~250 GB/s on elementwise passes.
+- Your P2 numbers for `"full"`.
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | MiB saved by `"attn"` (12 layers) | |
+| b | extra time for `"attn"`: 12 × (core matmuls + softmax pass), ms | |
+| c | MiB per ms for `"attn"` and for `"full"` | |
+
+> ✏️ **Prediction (attn: MiB saved / ms extra; which trade wins):**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+Per layer the two core matmuls are ~13 GFLOP (~3 ms at 4 TFLOP/s), and each elementwise pass over a 192 MiB tensor (scale, mask, softmax) reads and writes it (~1.6 ms each at 250 GB/s). With SDPA there is nothing big left inside the core to drop: think about why before you look at the sdpa rows.
+
+</details>
+
+**After running:** measured **…** · ✏️ hit or miss:
+
+---
+
+#### P4 · Ring vs "gather to rank 0, then broadcast" ⏱ 10 min
+
+**Question.** To all-reduce N bytes over p ranks, how many bytes does the **busiest** rank send plus receive with (a) the ring and (b) the naive scheme (everyone sends its tensor to rank 0, rank 0 adds them up and sends the result back to everyone)?
+
+**Given.** Ring: p − 1 reduce-scatter steps and p − 1 all-gather steps. In every step each rank sends one chunk of N/p bytes and receives one chunk of N/p bytes.
+
+**Work it out.**
+| p | ✏️ ring, busiest rank (send + receive) | ✏️ naive, rank 0 (send + receive) |
+|---|---|---|
+| 2 | | |
+| 4 | | |
+| 64 | | |
+
+> ✏️ **Prediction (formula for each, and which one's time grows with p):**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+Ring: 2(p − 1) steps × 2 directions × N/p. Naive: rank 0 receives p − 1 full tensors and sends p − 1 full tensors.
+
+</details>
+
+**After running:** ✏️ (no measurement: check your formula against Gibiansky's)
+
+---
+
+### Measured (Colab T4, one session)
+| quantity | predicted | measured |
+|---|---|---|
+| saved activations, manual, none / attn / full (MiB) | | |
+| saved activations, sdpa, none / attn / full (MiB) | | |
+| peak, manual, none / attn / full (MiB) | | |
+| peak, sdpa, none / attn / full (MiB) | | |
+| ms/step, manual, none / attn / full | | |
+| ms/step, sdpa, none / attn / full | | |
+| ring all-reduce vs `dist.all_reduce` (Mac, 2 and 4 processes) | identical | |
+
+### Questions (closed book first, then check)
+
+#### Q1 · Where do 34 and 5·a·s/h come from? · type: derive · ⏱ 10 min
+
+**A complete answer covers:** (a) the attention terms and the MLP terms of 34, op by op (the paper lists them in §4.1); (b) the three a·s²·b terms that make up 5; (c) your fp32, no-dropout version (P1's X and Y); (d) which term dominates for GPT-2 at T = 1024 (compute 5·a·s/h) and what changes at T = 128.
+
+> ✏️
+
+**Check against:** Korthikanti §4.1; your P1.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q2 · Full vs selective recomputation · type: compare · ⏱ 10 min
+
+**A complete answer covers:** (a) what each keeps and what each recomputes; (b) memory saved and time paid in your measurements, for manual and for sdpa; (c) why selective is the better default at large scale (its share of memory vs its share of FLOPs); (d) what dominated your peak once the blocks were checkpointed, and one way to fix it.
+
+> ✏️
+
+**Check against:** Korthikanti §5; `results/ckpt.csv` and `results/ckpt.png`.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q3 · Why is the ring bandwidth-optimal? · type: derive · ⏱ 10 min
+
+**A complete answer covers:** (a) bytes sent per rank, 2(p − 1)/p · N, from the two phases; (b) the lower bound: why every rank must receive at least (p − 1)/p · N in the reduce part and again in the gather part; (c) what the ring pays instead (2(p − 1) latency steps), and when that matters.
+
+> ✏️
+
+**Check against:** Gibiansky; Playbook appendix A0; your P4 table.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q4 · All-reduce = reduce-scatter + all-gather · type: explain · ⏱ 5 min
+
+**A complete answer covers:** (a) what each rank holds after each half; (b) where those two halves are in your `ring_all_reduce`; (c) one situation where stopping after the first half is useful.
+
+> ✏️
+
+**Check against:** Playbook appendix A0.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:

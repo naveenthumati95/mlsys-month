@@ -10,6 +10,10 @@ Days 1–2 run on one T4 through [`colab.ipynb`](colab.ipynb) (run the setup cel
 - `mlsys/memcalc.py` + `tests/test_memcalc.py`: parameter count and static training memory (weights, grads, optimizer state, buffers) computed from a `GPTConfig` alone, checked against the real model and a real AdamW step.
 - `mem_probe.py`: two fp32 AdamW steps of GPT-2 on the GPU; `memory_allocated` / `memory_reserved` after every phase (init, forward, backward, step, zero_grad) next to the calculator's prediction → `results/mem_probe.csv`, and a snapshot for https://pytorch.org/memory_viz → `results/mem_snapshot.pickle`.
 
+- `mlsys/gpt.py` `GPTConfig.act_ckpt` + `ckpt_bench.py` + `tests/test_act_ckpt.py`: activation recomputation, `"attn"` (only the attention core `_attn_core` is recomputed in backward) or `"full"` (every block). The tests check identical loss and gradients and that fewer bytes are saved; the bench measures saved activations, peak memory and ms/step for none / attn / full × manual / sdpa → `results/ckpt.csv`, `results/ckpt.png`. `mlsys/memcalc.py` `activation_memory` predicts the saved bytes.
+- `mlsys/dist.py`: process-group setup for torchrun (NCCL on GPUs, gloo on CPU), `reduce_scatter` that also works on gloo, and `run_workers` to start local gloo processes in tests.
+- `ring_allreduce.py` + `tests/test_ring.py`: ring all-reduce (reduce-scatter then all-gather) from `isend` / `irecv` only, checked against `dist.all_reduce` with 2 and 4 processes.
+
 ## Results (Tesla T4)
 
 ### Static memory, GPT-2 small, fp32 + AdamW (Day 1, Dec 20, B = 4, T = 1024, MiB of `memory_allocated`)
@@ -21,7 +25,17 @@ Prediction from `static_memory` (124,475,904 params × 16 B + 48 MiB of causal-m
 | after backward (step 1) | 997.7 | 1,026.9 |
 | after optimizer step (step 1) | 1,947.4 | 1,985.5 |
 | after zero_grad (step 2) | 1,472.5 | 1,501.7 |
-| step peak (step 1 / step 2) | — | 8,323.7 / 9,292.0 |
+| step peak (step 1 / step 2) | — | 8,323.7 / 9,292.0 (both include the 786 MiB logits the probe held during backward) |
+
+### Activation recomputation, GPT-2 small, fp32 + AdamW, B = 4, T = 1024 (Day 2)
+| attention | act_ckpt | saved activations MiB (predicted) | peak MiB | ms/step |
+|---|---|---|---|---|
+| manual | none | | | |
+| manual | attn | | | |
+| manual | full | | | |
+| sdpa | none | | | |
+| sdpa | attn | | | |
+| sdpa | full | | | |
 
 ## Gotchas
 - **A throwaway variable can hold GBs.** `_, loss = model(x, y)` keeps the logits ((4, 1024, 50304) fp32 = 786 MiB) alive until the next forward. The Dec 20 run had this bug; the measured column above subtracts it (raw values: 1,812.9 / 2,771.5 / 2,287.7 MiB). `mem_probe.py` now deletes the logits.

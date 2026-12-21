@@ -1,6 +1,6 @@
 """
 mlsys/memcalc.py must agree with the real model and the real optimizer. CPU only, a few seconds.
-Run:  pytest -q tests/test_memcalc.py          (or -k count / -k static for one function)
+Run:  pytest -q tests/test_memcalc.py          (or -k count / -k static / -k activation for one function)
 
 The full-size GPT-2 is built on the "meta" device: shapes and dtypes are real, but no memory is allocated
 and nothing is initialized, so it costs nothing.
@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from mlsys.gpt import GPT, GPTConfig
-from mlsys.memcalc import count_params, static_memory
+from mlsys.memcalc import activation_memory, count_params, static_memory
 
 CONFIGS = {
     "gpt2_50304": GPTConfig(vocab_size=50304),
@@ -96,3 +96,65 @@ def test_static_optim_vs_real_adamw():
     # Each parameter's state is {"step": scalar, "exp_avg": like p, "exp_avg_sq": like p}. Skip the scalar.
     states = [v for s in opt.state.values() for k, v in s.items() if k != "step"]
     assert static_memory(cfg)["optim"] == _nbytes(states)
+
+
+# ----------------------------------------------------------------------------- activation_memory
+
+def _saved_float_bytes(cfg: GPTConfig, B: int, T: int) -> int:
+    """
+    Bytes autograd actually keeps after one forward (with targets) of a real model on CPU: every tensor saved for
+    backward is caught with saved_tensors_hooks, deduplicated by storage (q, k, v are views of one qkv tensor),
+    parameters and non-float tensors skipped. A view keeps its whole storage alive, so the storage size counts.
+    """
+    torch.manual_seed(0)
+    m = GPT(cfg)
+    param_ptrs = {p.untyped_storage().data_ptr() for p in m.parameters()}
+    seen: dict[int, int] = {}
+
+    def pack(t):
+        st = t.untyped_storage()
+        if t.is_floating_point() and st.data_ptr() not in param_ptrs and st.nbytes() > 0:
+            seen[st.data_ptr()] = st.nbytes()
+        return t
+
+    x = torch.randint(0, cfg.vocab_size, (B, T))
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        _, loss = m(x, x)
+    return sum(seen.values())
+
+
+@pytest.mark.parametrize("attn", ["manual", "sdpa"])
+def test_activation_none_vs_autograd(attn):
+    """ckpt='none': your count vs what autograd really saves, within 1% (the per-row stats you ignore)."""
+    cfg = GPTConfig(block_size=64, vocab_size=101, n_layer=3, n_head=4, n_embd=64, attn_impl=attn)
+    B, T = 2, 64
+    real = _saved_float_bytes(cfg, B, T)
+    got = activation_memory(cfg, B, T, act_bytes=4, attn=attn, ckpt="none")
+    assert got["recompute"] == 0
+    assert got["blocks"] == cfg.n_layer * got["per_block"]
+    assert got["total"] == got["blocks"] + got["lm_head"]
+    assert abs(got["total"] - real) <= 0.01 * real, \
+        f"{attn}: yours {got['total']:,} B vs autograd {real:,} B ({100 * (got['total'] - real) / real:+.2f}%)"
+
+
+@pytest.mark.parametrize("attn", ["manual", "sdpa"])
+def test_activation_ckpt_relations(attn):
+    """'attn' and 'full' against 'none': what moves out of per_block and into recompute."""
+    cfg = GPTConfig(vocab_size=50304, attn_impl=attn)
+    B, T, by = 4, 1024, 4
+    none = activation_memory(cfg, B, T, act_bytes=by, attn=attn, ckpt="none")
+    att = activation_memory(cfg, B, T, act_bytes=by, attn=attn, ckpt="attn")
+    full = activation_memory(cfg, B, T, act_bytes=by, attn=attn, ckpt="full")
+    BTC = B * T * cfg.n_embd * by
+    # lm_head is never checkpointed
+    assert none["lm_head"] == att["lm_head"] == full["lm_head"]
+    # full: only each block's input is kept; one whole block is rebuilt at a time
+    assert full["per_block"] == BTC, "with full recomputation a block keeps only its input"
+    assert full["recompute"] == none["per_block"]
+    # attn: checkpointing the core can only remove tensors from per_block (q, k, v stay: they are its inputs)
+    assert att["per_block"] <= none["per_block"]
+    if attn == "manual":  # here the core's own tensors move from per_block to recompute
+        assert att["per_block"] + att["recompute"] == none["per_block"]
+        assert 0 < att["recompute"] and att["per_block"] < none["per_block"]
+    for d in (none, att, full):
+        assert d["blocks"] == cfg.n_layer * d["per_block"] and d["total"] == d["blocks"] + d["lm_head"]
