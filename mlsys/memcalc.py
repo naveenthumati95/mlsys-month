@@ -77,7 +77,47 @@ def activation_memory(cfg: GPTConfig, B: int, T: int, *, act_bytes: int = 4,
              SDPA's logsumexp): they are tiny.
     Done when: pytest -q tests/test_memcalc.py -k activation
     """
-    raise NotImplementedError
+    if attn not in ("manual", "sdpa"):
+        raise ValueError(f"Unknown attention mode: {attn}")
+    if ckpt not in ("none", "attn", "full"):
+        raise ValueError(f"Unknown checkpoint mode: {ckpt}")
+
+    C = cfg.n_embd
+    nh = cfg.n_head
+    T = cfg.block_size
+    L = cfg.n_layer
+
+    BTC = B * T * C * act_bytes
+    qkv = BTC * 3
+    mlp = BTC * 4
+    attn_matrix = B * nh * T * T * act_bytes
+
+    block_linear = 16 * BTC
+
+    block_full = block_linear
+    if attn == "manual":
+        block_full += attn_matrix
+
+    if ckpt == "none":
+        per_block = block_full
+        recompute = 0
+    elif ckpt == "attn":
+        per_block = block_linear
+        recompute = attn_matrix if attn == "manual" else 0
+    else:
+        per_block = BTC
+        recompute = block_full
+
+    lm_head = BTC + BTC + B * T * cfg.vocab_size * act_bytes
+    blocks = per_block * L
+    total = blocks + lm_head
+    return {
+        "per_block": per_block,
+        "blocks": blocks,
+        "lm_head": lm_head,
+        "recompute": recompute,
+        "total": total,
+    }
 
 
 def report(d: dict[str, int], title: str = "") -> str:

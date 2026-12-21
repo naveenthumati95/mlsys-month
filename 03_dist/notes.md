@@ -191,30 +191,30 @@ Setup for P1–P3: **GPT-2 small (vocab 50,304), fp32, AdamW, B = 4, T = 1024, C
 - C = 768, nh = 12, fp32 = 4 bytes. Write sizes in units of **B·T·C** (one (B, T, C) tensor = 12 MiB here) and **B·nh·T²** (one score-sized tensor = 192 MiB here).
 - What each op's backward needs:
 
-| op (in order) | what its backward needs | ✏️ new elements saved |
-|---|---|---|
-| `ln_1(x)` | its input x (+ two tiny per-row stats: ignore) | |
-| `c_attn(·)` | its input | |
-| `q @ kᵀ` | q and k. They are views of the qkv output, so the **whole** qkv tensor stays alive | |
-| `* scale`, `masked_fill` | `* scale`: nothing. `masked_fill`: the bool mask `mask == 0`, (T, T) bytes, tiny: ignore | 0 |
-| `softmax` | its output | |
-| `att @ v` | att (the softmax output, already counted) and v (already alive inside qkv) | |
-| `c_proj(y)` | its input y (a new contiguous copy of the heads) | |
-| `ln_2`, `c_fc` | their inputs | |
-| `gelu` | its input (the c_fc output, (B, T, 4C)) | |
-| `mlp.c_proj` | its input (the gelu output, (B, T, 4C)) | |
+| op (in order)            | what its backward needs                                                                  | ✏️ new elements saved |
+| ------------------------ | ---------------------------------------------------------------------------------------- | --------------------- |
+| `ln_1(x)`                | its input x (+ two tiny per-row stats: ignore)                                           | BTC                   |
+| `c_attn(·)`              | its input                                                                                | BTC                   |
+| `q @ kᵀ`                 | q and k. They are views of the qkv output, so the **whole** qkv tensor stays alive       | 3BTC                  |
+| `* scale`, `masked_fill` | `* scale`: nothing. `masked_fill`: the bool mask `mask == 0`, (T, T) bytes, tiny: ignore | 0                     |
+| `softmax`                | its output                                                                               | B.nh.T²               |
+| `att @ v`                | att (the softmax output, already counted) and v (already alive inside qkv)               | 0                     |
+| `c_proj(y)`              | its input y (a new contiguous copy of the heads)                                         | BTC                   |
+| `ln_2`, `c_fc`           | their inputs                                                                             | 2BTC                  |
+| `gelu`                   | its input (the c_fc output, (B, T, 4C))                                                  | 4BTC                  |
+| `mlp.c_proj`             | its input (the gelu output, (B, T, 4C))                                                  | 4BTC                  |
 
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | add up the column above: ? × B·T·C + ? × B·nh·T² | |
-| b | bytes per block (× 4 bytes), in MiB | |
-| c | all 12 blocks, in MiB | |
-| d | Korthikanti's per-layer formula is s·b·h·(34 + 5·a·s/h) bytes for fp16 **with** dropout. His dropout terms are one a·s²·b mask (1 byte), the dropout output 2·a·s²·b, and two s·b·h masks (1 byte each). Drop them, double for fp32, and write it as s·b·h·(X + Y·a·s/h): X = ?, Y = ? Same as your a? | |
+| a | add up the column above: ? × B·T·C + ? × B·nh·T² | 16BTC + BnhT² |
+| b | bytes per block (× 4 bytes), in MiB | 64BTC + 4BnhT² = 384 MiB |
+| c | all 12 blocks, in MiB | 4608 MiB |
+| d | Korthikanti's per-layer formula is s·b·h·(34 + 5·a·s/h) bytes for fp16 **with** dropout. His dropout terms are one a·s²·b mask (1 byte), the dropout output 2·a·s²·b, and two s·b·h masks (1 byte each). Drop them, double for fp32, and write it as s·b·h·(X + Y·a·s/h): X = ?, Y = ? Same as your a? | X = 64 and Y = 4, same as a |
 
-> ✏️ **Prediction (one block / 12 blocks, MiB):**
+> ✏️ **Prediction (one block / 12 blocks, MiB):** 384 MiB for one block, 4.6 GiB for all 12 blocks
 >
-> ✏️ **Which of the two kinds of terms is bigger at T = 1024, in one line:**
+> ✏️ **Which of the two kinds of terms is bigger at T = 1024, in one line:** Neither: they are exactly equal. Linear part 64·s·b·h = 16 × 12 MiB = 192 MiB; scores 4·a·s²·b = 192 MiB, because Y·a·s/h = 4 × 12 × 1024 / 768 = 64 = X. Below T = 1024 the linear part wins, above it the scores win (they grow as T², the rest as T).
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -240,15 +240,15 @@ The linear-in-T part comes to 16·B·T·C elements per block. Only one row is (T
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | kept per block with full recomputation (only its input) × 12, in MiB | |
-| b | the after-last-block part (ln_f + lm_head inputs + log-softmax), in MiB | |
-| c | saved activations = a + b | |
-| d | peak ≈ static (1,472.5) + grads that already exist + c + one block's activations while it is recomputed (P1) + the 2 × 786 MiB gradient buffers | |
-| e | extra time = one more forward of the 12 blocks only, in ms; step time | |
+| a | kept per block with full recomputation (only its input) × 12, in MiB | 12BTC = 144 MiB |
+| b | the after-last-block part (ln_f + lm_head inputs + log-softmax), in MiB | 12 + 12 + 786 = 810 MiB |
+| c | saved activations = a + b | 954 MiB |
+| d | peak ≈ static (1,472.5) + grads that already exist + c + one block's activations while it is recomputed (P1) + the 2 × 786 MiB gradient buffers | 4382.5 MiB |
+| e | extra time = one more forward of the 12 blocks only, in ms; step time | 1500 ms, extra = approx 300 ms |
 
-> ✏️ **Prediction (saved MiB / peak MiB / ms per step):**
+> ✏️ **Prediction (saved MiB / peak MiB / ms per step):** saved : 954 MiB, peak : 4382.5 MiB, ms per step : 1500 ms.
 >
-> ✏️ **What is the biggest thing left in memory once the blocks are checkpointed, in one line:**
+> ✏️ **What is the biggest thing left in memory once the blocks are checkpointed, in one line:** **The LM head part: cross-entropy's log-softmax (786 MiB, saved for backward) and, at the start of backward, the two 786 MiB gradient buffers.** (The logits themselves are not saved by autograd; only the caller's reference keeps them alive.) The transformer blocks are no longer the dominant memory consumer.
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -272,11 +272,11 @@ At the very start of backward no gradient exists yet, so step d's "grads that al
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | MiB saved by `"attn"` (12 layers) | |
-| b | extra time for `"attn"`: 12 × (core matmuls + softmax pass), ms | |
-| c | MiB per ms for `"attn"` and for `"full"` | |
+| a | MiB saved by `"attn"` (12 layers) | 2304 MiB |
+| b | extra time for `"attn"`: 12 × (core matmuls + softmax pass), ms | 12(3.25 + 4.6) = 94.2 ms |
+| c | MiB per ms for `"attn"` and for `"full"` | 24.45 and 14.9 MiB / ms respectively (full saves 4,608 − 144 = 4,464 MiB for ~300 ms) |
 
-> ✏️ **Prediction (attn: MiB saved / ms extra; which trade wins):**
+> ✏️ **Prediction (attn: MiB saved / ms extra; which trade wins):** attn: 2,304 MiB saved for ~94 ms extra (24.5 MiB/ms) vs full 14.9 MiB/ms, so attn wins per ms (but full saves about twice as much in total)
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 

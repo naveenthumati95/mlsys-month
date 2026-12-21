@@ -74,7 +74,10 @@ class CausalSelfAttention(nn.Module):
         # TODO(you) act_ckpt == "attn": run the attention core (self._attn_core) under activation checkpointing,
         #   so the tensors it creates are not kept for backward but recomputed during it.
         #   Done when: pytest -q tests/test_act_ckpt.py
-        y = self._attn_core(q, k, v)
+        if self.act_ckpt == "attn":
+            y = torch.utils.checkpoint.checkpoint(self._attn_core, q, k, v, use_reentrant = False)
+        else:
+            y = self._attn_core(q, k, v)
         assert y.shape == (B, nh, T, hs), y.shape          # both branches return heads on dim 1
         y = y.transpose(1, 2).contiguous().view(B, T, C)   # re-assemble heads: (B, T, nh, hs) -> (B, T, C)
         assert y.shape == (B, T, C), y.shape
@@ -188,7 +191,10 @@ class GPT(nn.Module):
             # TODO(you) act_ckpt == "full": run each block under activation checkpointing, so only the block's
             #   input is kept for backward and everything inside it is recomputed during backward.
             #   Done when: pytest -q tests/test_act_ckpt.py
-            x = block(x)
+            if self.config.act_ckpt == "full":
+                x = torch.utils.checkpoint.checkpoint(block, x, use_reentrant = False)
+            else:
+                x = block(x)
         x = self.transformer['ln_f'](x)
         logits = self.lm_head(x)
         if targets is None:
