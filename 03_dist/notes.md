@@ -222,7 +222,7 @@ The linear-in-T part comes to 16·B·T·C elements per block. Only one row is (T
 
 </details>
 
-**After running:** measured **…** · ✏️ hit or miss:
+**After running:** measured **5,432.3 MiB** of saved activations with manual attention and no recomputation (`ckpt_bench.py`, step ≥ 2), vs **5,418 MiB** from `activation_memory` (12 × 384 for the blocks + 810 for the LM head): **+0.26%**, the per-row LayerNorm stats. · ✏️ hit or miss: **hit**: 384 MiB per block and 4,608 MiB for the blocks are confirmed to within 0.3%.
 
 ---
 
@@ -256,7 +256,7 @@ At the very start of backward no gradient exists yet, so step d's "grads that al
 
 </details>
 
-**After running:** measured **…** · ✏️ hit or miss:
+**After running:** measured saved **954.0 MiB** (exactly), peak **4,028.5 MiB**, **1,434.1 ms** per step (no recomputation: 1,144.8 ms, so **+289.3 ms**) · ✏️ hit or miss: **hit** on saved and on time (+289 vs ~300 ms). **Peak: 9% below the 4,382.5 upper bound**: 1,472.5 static + 954 saved + 2 × 786 gradient buffers = 3,998.5, plus ~30 MiB of cuBLAS workspaces and rounding = 4,028.5. So the 384 MiB block recompute is not alive at the same time as the two logits-sized buffers: those are freed in the LM-head backward, before the first block is recomputed.
 
 ---
 
@@ -284,7 +284,7 @@ Per layer the two core matmuls are ~13 GFLOP (~3 ms at 4 TFLOP/s), and each elem
 
 </details>
 
-**After running:** measured **…** · ✏️ hit or miss:
+**After running:** manual attention: `"attn"` saved **2,317 MiB** (5,432.3 → 3,115.2) for **+114.5 ms** (1,144.8 → 1,259.3) = **20.2 MiB/ms**; `"full"` saved 4,478 MiB for +289.3 ms = **15.5 MiB/ms**. SDPA: `"attn"` saved **nothing** (3,117.1 → 3,114.8) and cost +46.6 ms. · ✏️ hit or miss: **hit**: memory exact, time +115 vs ~94 ms predicted (the recompute also re-runs `mask == 0` and the scale pass), and `"attn"` wins per ms as predicted.
 
 ---
 
@@ -316,12 +316,12 @@ Ring: 2(p − 1) steps × 2 directions × N/p. Naive: rank 0 receives p − 1 fu
 ### Measured (Colab T4, one session)
 | quantity | predicted | measured |
 |---|---|---|
-| saved activations, manual, none / attn / full (MiB) | | |
-| saved activations, sdpa, none / attn / full (MiB) | | |
-| peak, manual, none / attn / full (MiB) | | |
-| peak, sdpa, none / attn / full (MiB) | | |
-| ms/step, manual, none / attn / full | | |
-| ms/step, sdpa, none / attn / full | | |
+| saved activations, manual, none / attn / full (MiB) | 5,418 / 3,114 / 954 | 5,432.3 / 3,115.2 / 954.0 |
+| saved activations, sdpa, none / attn / full (MiB) | 3,114 / 3,114 / 954 | 3,117.1 / 3,114.8 / 954.0 |
+| peak, manual, none / attn / full (MiB) | ~8,506 (Day 1 − 786) / — / ≤ 4,382.5 | 8,506.0 / 6,184.7 / 4,028.5 |
+| peak, sdpa, none / attn / full (MiB) | — | 6,196.0 / 6,193.7 / 4,028.5 |
+| ms/step, manual, none / attn / full | ~1,200 / +~94 / ~1,500 | 1,144.8 / 1,259.3 / 1,434.1 |
+| ms/step, sdpa, none / attn / full | — | 1,031.1 / 1,077.7 / 1,232.7 |
 | ring all-reduce vs `dist.all_reduce` (Mac, 2 and 4 processes) | identical | |
 
 ### Questions (closed book first, then check)
@@ -330,7 +330,13 @@ Ring: 2(p − 1) steps × 2 directions × N/p. Naive: rank 0 receives p − 1 fu
 
 **A complete answer covers:** (a) the attention terms and the MLP terms of 34, op by op (the paper lists them in §4.1); (b) the three a·s²·b terms that make up 5; (c) your fp32, no-dropout version (P1's X and Y); (d) which term dominates for GPT-2 at T = 1024 (compute 5·a·s/h) and what changes at T = 128.
 
-> ✏️
+> ✏️ (a) Per layer, in bytes with 16-bit activations (Korthikanti §4.1). **Attention block: 11·sbh.** The QKV matmul keeps its input (2sbh); QKᵀ keeps Q and K (4sbh); softmax × V keeps V (2sbh); the output projection keeps its input (2sbh); the output dropout keeps its mask (sbh). **MLP block: 19·sbh.** The first linear keeps its input (2sbh); GeLU keeps its input, which is 4h wide (8sbh); the second linear keeps the GeLU output (8sbh); the dropout keeps its mask (sbh). **LayerNorms: 4·sbh** (two of them, 2sbh each). 11 + 19 + 4 = **34**.
+>
+> (b) The 5·as²b comes from attention only: the softmax output (2as²b), the softmax-dropout mask (as²b) and the dropout output, which is what multiplies V (2as²b).
+>
+> (c) No dropout: 34 − 2 = 32 and 5 − 3 = 2. fp32 doubles both, so **X = 64, Y = 4**, i.e. 16 (B, T, C) tensors and one (B, nh, T, T) tensor per block, which is P1.
+>
+> (d) **GPT-2 at T = 1024:** 5·a·s/h = 5 × 12 × 1024 / 768 = **80 > 34**, so in Korthikanti's fp16 + dropout form the scores dominate (70% of the activations). In our fp32, no-dropout form it is 64 vs 64: exactly equal (192 MiB each per block). **At T = 128:** 5·a·s/h = 10 < 34 (ours: 8 vs 64), so the linear part dominates and recomputing the attention core would save little. The score term grows as T², everything else as T.
 
 **Check against:** Korthikanti §4.1; your P1.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
@@ -341,7 +347,13 @@ Ring: 2(p − 1) steps × 2 directions × N/p. Naive: rank 0 receives p − 1 fu
 
 **A complete answer covers:** (a) what each keeps and what each recomputes; (b) memory saved and time paid in your measurements, for manual and for sdpa; (c) why selective is the better default at large scale (its share of memory vs its share of FLOPs); (d) what dominated your peak once the blocks were checkpointed, and one way to fix it.
 
-> ✏️
+> ✏️ (a) **Full:** keeps only each block's input (one (B, T, C) tensor); in backward it reruns the whole block's forward to rebuild everything. **Selective (`"attn"`):** keeps everything outside the attention core (16 (B, T, C) tensors per block, q, k, v included, since they are the core's inputs) and recomputes only q·kᵀ → mask → softmax → ·v.
+>
+> (b) **Manual attention:** `"attn"` cut saved activations 5,432 → 3,115 MiB (−2,317) and the peak 8,506 → 6,185 MiB for +114.5 ms (+10%). `"full"` cut them to 954 MiB (−4,478) and the peak to 4,029 MiB (−53%) for +289 ms (+25%, about one extra forward of the blocks). Per ms: 20.2 vs 15.5 MiB. **SDPA:** `"attn"` saved nothing and cost +47 ms, because SDPA already never stores the (T, T) scores: it keeps the output and one logsumexp per row and recomputes the scores in its own backward. With SDPA you get selective recomputation's memory for free and faster (3,117 MiB at 1,031 ms vs manual + `"attn"` 3,115 MiB at 1,259 ms). `"full"` on SDPA: 954 MiB for +202 ms (+20%).
+>
+> (c) At large scale (long sequences, many heads) the a·s²·b terms are most of the activation memory (5as/h ≫ 34), but the core's FLOPs (two matmuls over s² per head plus elementwise passes) are a small share of the layer's FLOPs, which are dominated by the 24·b·s·h² of the linear layers. So selective recomputation buys most of the memory back for a few percent of extra compute, while full recomputation pays a whole extra forward (~33% more FLOPs). Korthikanti combines it with sequence parallelism and makes it the default.
+>
+> (d) Once the blocks were checkpointed, the **LM head** dominated the peak: the 786 MiB log-softmax saved by cross-entropy plus two more 786 MiB gradient buffers at the start of backward = 2.3 GiB of the 4.0 GiB peak (static memory 1.5 GiB, the block inputs only 144 MiB). **Fix:** never build the full (B, T, V) tensors: compute the loss in chunks of tokens (chunked cross-entropy, recomputing each chunk's logits in backward) or use a fused linear + cross-entropy kernel; keeping the logits in bf16 halves it.
 
 **Check against:** Korthikanti §5; `results/ckpt.csv` and `results/ckpt.png`.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:

@@ -28,16 +28,24 @@ Prediction from `static_memory` (124,475,904 params × 16 B + 48 MiB of causal-m
 | step peak (step 1 / step 2) | — | 8,323.7 / 9,292.0 (both include the 786 MiB logits the probe held during backward) |
 
 ### Activation recomputation, GPT-2 small, fp32 + AdamW, B = 4, T = 1024 (Day 2)
+Saved activations = `memory_allocated` right after forward (logits dropped) minus before it, step ≥ 2; predicted by `activation_memory` (per block 16 (B, T, C) tensors + one (B, nh, T, T) tensor for manual attention, LM head 2 (B, T, C) + the (B, T, V) log-softmax). Colab T4, Dec 21, one session. Plot: [`results/ckpt.png`](results/ckpt.png).
+
 | attention | act_ckpt | saved activations MiB (predicted) | peak MiB | ms/step |
 |---|---|---|---|---|
-| manual | none | | | |
-| manual | attn | | | |
-| manual | full | | | |
-| sdpa | none | | | |
-| sdpa | attn | | | |
-| sdpa | full | | | |
+| manual | none | 5,432 (5,418) | 8,506 | 1,145 |
+| manual | attn | 3,115 (3,114) | 6,185 | 1,259 |
+| manual | full | 954 (954) | 4,029 | 1,434 |
+| sdpa | none | 3,117 (3,114) | 6,196 | 1,031 |
+| sdpa | attn | 3,115 (3,114) | 6,194 | 1,078 |
+| sdpa | full | 954 (954) | 4,029 | 1,233 |
+
+- **The calculator is exact to within 0.3%** for every configuration: the gap is the per-row LayerNorm and logsumexp stats it ignores.
+- **Selective (`attn`) vs full:** with manual attention `attn` saves 2.3 GiB for +10% time (20 MiB per ms), `full` saves 4.4 GiB for +25% (15.5 MiB per ms).
+- **SDPA already is selective recomputation:** it never stores the (T, T) scores, so `attn` on top of it saves nothing and only costs time, and plain SDPA matches manual + `attn` in memory while being 18% faster.
+- **With full recomputation the LM head is the peak:** 786 MiB log-softmax + two 786 MiB gradient buffers = 2.3 GiB of the 4.0 GiB peak.
 
 ## Gotchas
 - **A throwaway variable can hold GBs.** `_, loss = model(x, y)` keeps the logits ((4, 1024, 50304) fp32 = 786 MiB) alive until the next forward. The Dec 20 run had this bug; the measured column above subtracts it (raw values: 1,812.9 / 2,771.5 / 2,287.7 MiB). `mem_probe.py` now deletes the logits.
 - **cuBLAS workspaces count as allocated memory**: 8.1 MiB per thread that runs a matmul (the forward thread and autograd's backward thread), created at the first matmul.
 - **`memory_reserved` stays at the peak.** After step 2, 2.3 GB of live tensors sat in 10.0 GB reserved; nvidia-smi showed only ~139 MiB more (the CUDA context, smaller than expected thanks to lazy module loading).
+- **The peak with full recomputation is not static + saved + one recomputed block + the logits gradients.** The two 786 MiB logits-sized gradient buffers are freed during the LM-head backward, before the first block is recomputed, so they never overlap: peak = 1,472.5 + 954 + 2 × 786 + ~30 = 4,028.5 MiB.
