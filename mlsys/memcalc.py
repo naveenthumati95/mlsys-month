@@ -84,7 +84,6 @@ def activation_memory(cfg: GPTConfig, B: int, T: int, *, act_bytes: int = 4,
 
     C = cfg.n_embd
     nh = cfg.n_head
-    T = cfg.block_size
     L = cfg.n_layer
 
     BTC = B * T * C * act_bytes
