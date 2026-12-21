@@ -13,6 +13,9 @@ Run from mlsys-month/:
 import torch
 import torch.distributed as dist
 
+def cdiv(a, b):
+    return (a + b - 1) // b
+
 
 def ring_all_reduce(t: torch.Tensor) -> torch.Tensor:
     """TODO(you)
@@ -24,7 +27,61 @@ def ring_all_reduce(t: torch.Tensor) -> torch.Tensor:
     Must: no dist.all_reduce or any other collective inside.
     Done when: pytest -q tests/test_ring.py
     """
-    raise NotImplementedError
+    r = dist.get_rank()
+    p = dist.get_world_size()
+    N = t.shape[0]
+    blk = cdiv(N, p)
+    right = (r + 1) % p
+    left = (r + p - 1) % p
+
+    def chunk_bounds(idx):
+        start = min(N, idx * blk)
+        end = min(N, start + blk)
+        return start, end
+
+    tmp = torch.zeros(blk)
+    for i in range(p-1):
+        # Chunk to send
+        send_idx = (r - i) % p
+        # Chunk to receive and accumulate
+        recv_idx = (r - i - 1) % p
+        ss, se = chunk_bounds(send_idx)
+        rs, re = chunk_bounds(recv_idx)
+        send_buf = t[ss:se]
+        recv_buf = torch.empty(
+            re - rs,
+            dtype=t.dtype,
+            device=t.device
+        )
+        req1 = dist.isend(tensor=send_buf, dst=right)
+        req2 = dist.irecv(tensor=recv_buf, src=left)
+        req1.wait()
+        req2.wait()
+        # Accumulate received chunk
+        t[rs:re] += recv_buf
+
+    for i in range(p - 1):
+        # Chunk to forward
+        send_idx = (r + 1 - i) % p
+        # Chunk received from left neighbour
+        recv_idx = (r - i) % p
+        ss, se = chunk_bounds(send_idx)
+        rs, re = chunk_bounds(recv_idx)
+        send_buf = t[ss:se]
+        recv_buf = torch.empty(
+            re - rs,
+            dtype=t.dtype,
+            device=t.device
+        )
+        req1 = dist.isend(tensor=send_buf, dst=right)
+        req2 = dist.irecv(tensor=recv_buf, src=left)
+        req1.wait()
+        req2.wait()
+        # Store the received completed chunk
+        t[rs:re].copy_(recv_buf)
+
+    return t
+    
 
 
 def _check_and_time():

@@ -297,11 +297,11 @@ Per layer the two core matmuls are ~13 GFLOP (~3 ms at 4 TFLOP/s), and each elem
 **Work it out.**
 | p | ✏️ ring, busiest rank (send + receive) | ✏️ naive, rank 0 (send + receive) |
 |---|---|---|
-| 2 | | |
-| 4 | | |
-| 64 | | |
+| 2 | 2N | 2N |
+| 4 | 3N | 6N |
+| 64 | 3.9375N | 126N |
 
-> ✏️ **Prediction (formula for each, and which one's time grows with p):**
+> ✏️ **Prediction (formula for each, and which one's time grows with p):** for ring: 4(p-1)(N/p) and for naive:  2(p-1)N. The native one's time grows with p.
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -309,7 +309,7 @@ Ring: 2(p − 1) steps × 2 directions × N/p. Naive: rank 0 receives p − 1 fu
 
 </details>
 
-**After running:** ✏️ (no measurement: check your formula against Gibiansky's)
+**After running:** ✏️ (no measurement) **hit**: Gibiansky's per-GPU data sent is 2(p − 1)·N/p, i.e. 4(p − 1)·N/p sent + received, the same as mine. Naive grows linearly with p at rank 0 (126N at p = 64); the ring tends to a constant 4N.
 
 ---
 
@@ -322,7 +322,7 @@ Ring: 2(p − 1) steps × 2 directions × N/p. Naive: rank 0 receives p − 1 fu
 | peak, sdpa, none / attn / full (MiB) | — | 6,196.0 / 6,193.7 / 4,028.5 |
 | ms/step, manual, none / attn / full | ~1,200 / +~94 / ~1,500 | 1,144.8 / 1,259.3 / 1,434.1 |
 | ms/step, sdpa, none / attn / full | — | 1,031.1 / 1,077.7 / 1,232.7 |
-| ring all-reduce vs `dist.all_reduce` (Mac, 2 and 4 processes) | identical | |
+| ring all-reduce vs `dist.all_reduce` (CPU, gloo) | identical | **identical** (max abs diff ≤ 1e-6) for 2, 3, 4, 5 and 8 processes and lengths 1 → 4,099, including lengths shorter than p and not divisible by p; no collective called |
 
 ### Questions (closed book first, then check)
 
@@ -364,7 +364,11 @@ Ring: 2(p − 1) steps × 2 directions × N/p. Naive: rank 0 receives p − 1 fu
 
 **A complete answer covers:** (a) bytes sent per rank, 2(p − 1)/p · N, from the two phases; (b) the lower bound: why every rank must receive at least (p − 1)/p · N in the reduce part and again in the gather part; (c) what the ring pays instead (2(p − 1) latency steps), and when that matters.
 
-> ✏️
+> ✏️ (a) Ring all-reduce = p − 1 reduce-scatter steps + p − 1 all-gather steps. In each step every rank sends one chunk of N/p bytes to its right neighbour (and receives one from its left). So each rank sends 2(p − 1)·N/p bytes and receives the same: **2(p − 1)/p · N each way**, which tends to 2N, independent of p.
+>
+> (b) **Lower bound.** Reduce part: the sum of every element needs a contribution from all p ranks. If each rank ends up owning the final sum of a 1/p slice, every other rank's (p − 1)/p of the data has to leave that rank at least once, so on average each rank sends at least (p − 1)/p · N. Gather part: every rank must end with the full N, of which it owns only N/p, so it must receive at least (p − 1)/p · N. Together: at least 2(p − 1)/p · N per rank, which the ring achieves exactly, with every link busy in every step. That is why it is bandwidth-optimal.
+>
+> (c) **What it pays instead: latency.** 2(p − 1) sequential steps, each paying α (launch + link latency). Time ≈ 2(p − 1)·α + 2(p − 1)/p · N·β. For large messages the β term dominates and the ring is optimal; for small messages or very large p the 2(p − 1)·α term dominates, which is why NCCL switches to tree algorithms (O(log p) latency) for small messages and why DDP packs gradients into big buckets.
 
 **Check against:** Gibiansky; Playbook appendix A0; your P4 table.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
@@ -375,7 +379,11 @@ Ring: 2(p − 1) steps × 2 directions × N/p. Naive: rank 0 receives p − 1 fu
 
 **A complete answer covers:** (a) what each rank holds after each half; (b) where those two halves are in your `ring_all_reduce`; (c) one situation where stopping after the first half is useful.
 
-> ✏️
+> ✏️ (a) **After reduce-scatter**, rank r holds the fully summed values of one 1/p chunk (chunk (r + 1) mod p in my indexing), and partial sums everywhere else. **After all-gather**, every rank holds all p summed chunks, i.e. the full all-reduce result.
+>
+> (b) In `ring_all_reduce`: the first loop (p − 1 steps, `t[rs:re] += recv_buf`) is the reduce-scatter: each step adds the incoming partial chunk into the local one. The second loop (p − 1 steps, `t[rs:re].copy_(recv_buf)`) is the all-gather: the finished chunks travel around the ring and are copied, not added.
+>
+> (c) **Stopping after the first half** is useful whenever a rank only needs its own slice of the sum. That is exactly ZeRO: with sharded optimizer states each rank only updates its 1/p of the parameters, so it only needs the summed gradient for that slice (reduce-scatter). It then all-gathers the updated parameters instead of the gradients, so ZeRO-1/2 cost the same communication as DDP's all-reduce.
 
 **Check against:** Playbook appendix A0.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:

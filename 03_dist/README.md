@@ -44,6 +44,9 @@ Saved activations = `memory_allocated` right after forward (logits dropped) minu
 - **SDPA already is selective recomputation:** it never stores the (T, T) scores, so `attn` on top of it saves nothing and only costs time, and plain SDPA matches manual + `attn` in memory while being 18% faster.
 - **With full recomputation the LM head is the peak:** 786 MiB log-softmax + two 786 MiB gradient buffers = 2.3 GiB of the 4.0 GiB peak.
 
+### Ring all-reduce from send/recv (Day 2)
+`ring_all_reduce` (reduce-scatter then all-gather, `isend` / `irecv` to the ring neighbours only) matches `dist.all_reduce` to ≤ 1e-6 for 2, 3, 4, 5 and 8 CPU processes (gloo) and lengths from 1 to 4,099, including lengths shorter than p and not divisible by p. Each rank sends 2(p − 1)/p · N bytes, which tends to 2N for any p, against 2(p − 1)·N through rank 0 for gather-then-broadcast. Timing on the 2×T4 link is Day 3.
+
 ## Gotchas
 - **A throwaway variable can hold GBs.** `_, loss = model(x, y)` keeps the logits ((4, 1024, 50304) fp32 = 786 MiB) alive until the next forward. The Dec 20 run had this bug; the measured column above subtracts it (raw values: 1,812.9 / 2,771.5 / 2,287.7 MiB). `mem_probe.py` now deletes the logits.
 - **cuBLAS workspaces count as allocated memory**: 8.1 MiB per thread that runs a matmul (the forward thread and autograd's backward thread), created at the first matmul.
