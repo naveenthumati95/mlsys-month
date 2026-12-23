@@ -39,7 +39,6 @@ def ring_all_reduce(t: torch.Tensor) -> torch.Tensor:
         end = min(N, start + blk)
         return start, end
 
-    tmp = torch.zeros(blk)
     for i in range(p-1):
         # Chunk to send
         send_idx = (r - i) % p
@@ -53,10 +52,11 @@ def ring_all_reduce(t: torch.Tensor) -> torch.Tensor:
             dtype=t.dtype,
             device=t.device
         )
-        req1 = dist.isend(tensor=send_buf, dst=right)
-        req2 = dist.irecv(tensor=recv_buf, src=left)
-        req1.wait()
-        req2.wait()
+        # send and recv posted as one group: separate NCCL p2p ops run one after another and deadlock
+        reqs = dist.batch_isend_irecv([dist.P2POp(dist.isend, send_buf, right),
+                                       dist.P2POp(dist.irecv, recv_buf, left)])
+        for req in reqs:
+            req.wait()
         # Accumulate received chunk
         t[rs:re] += recv_buf
 
@@ -73,10 +73,11 @@ def ring_all_reduce(t: torch.Tensor) -> torch.Tensor:
             dtype=t.dtype,
             device=t.device
         )
-        req1 = dist.isend(tensor=send_buf, dst=right)
-        req2 = dist.irecv(tensor=recv_buf, src=left)
-        req1.wait()
-        req2.wait()
+        # send and recv posted as one group: separate NCCL p2p ops run one after another and deadlock
+        reqs = dist.batch_isend_irecv([dist.P2POp(dist.isend, send_buf, right),
+                                       dist.P2POp(dist.irecv, recv_buf, left)])
+        for req in reqs:
+            req.wait()
         # Store the received completed chunk
         t[rs:re].copy_(recv_buf)
 
