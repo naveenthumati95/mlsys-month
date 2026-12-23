@@ -396,32 +396,34 @@ Code: `03_dist/allreduce_bench.py` (`time_collective`, `fit_alpha_beta`, `ring_t
 Setup for every card: **Kaggle, 2 × Tesla T4, NCCL, fp32 buffers, p = 2.** 1 GB = 10⁹ bytes (bandwidths), 1 MiB = 2²⁰ bytes (buffer sizes).
 The model: one ring all-reduce of n bytes over p ranks takes **T(n) = 2(p − 1)·α + 2(p − 1)/p · n·β**. For p = 2 that is **2α + n·β**.
 
-### Predictions (before running anything; cell 2's `nvidia-smi topo -m` output is allowed)
+### Predictions (before running anything: no Kaggle cell needed)
 
-#### P1 · Bus bandwidth of the 2×T4 link ⏱ 10 min
+#### P1 · Bus bandwidth of the 2×T4 link, with and without P2P ⏱ 10 min
 
-**Question.** What bus bandwidth (GB/s) will `all_reduce` reach on a 256 MiB buffer, and how long (ms) will that one all-reduce take?
+**Question.** What bus bandwidth (GB/s) will `all_reduce` reach on a 256 MiB buffer, and how long (ms) will that one all-reduce take, in each of the two runs: D3-b (NCCL's default, P2P allowed) and D3-c (`NCCL_P2P_DISABLE=1`)?
 
 **Given.**
 - The two T4s talk over **PCIe Gen3 ×16**: 15.75 GB/s per direction on paper, about 11–13 GB/s achievable. There is no NVLink.
-- Two scenarios. **P2P works:** the GPUs copy straight to each other over PCIe, and NCCL reaches roughly 70–85% of the achievable link. **No P2P** (the GPUs sit under different CPU sockets, or the VM blocks it): NCCL stages every chunk through host memory, roughly 4–8 GB/s.
-- `nvidia-smi topo -m`: `PIX` / `PXB` = same PCIe switch (P2P likely), `PHB` = through the CPU's host bridge (P2P often slower or off), `NODE` / `SYS` = across CPU sockets (P2P usually off). `can_device_access_peer` tells you directly.
-- For p = 2, busbw = algbw × 2(p − 1)/p = algbw. 256 MiB = 268 MB.
+- **P2P** = the GPUs copy straight into each other's memory over PCIe. When it works, NCCL reaches roughly 70–85% of the achievable link.
+- **Without P2P**, NCCL stages every chunk through a buffer in host (CPU) memory: GPU 0 → host → GPU 1, two PCIe hops and a CPU-memory copy per chunk. That typically gives 4–8 GB/s.
+- D3-c forces the second case. D3-b uses P2P only if the machine allows it: on cloud VMs the two GPUs are sometimes not allowed to talk directly, and then D3-b falls back to the host path too, and both runs come out the same.
+- For p = 2, busbw = algbw × 2(p − 1)/p = algbw, and the ring moves exactly n bytes each way. 256 MiB = 268 MB.
 
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | which scenario, from cell 2's output, and why | |
-| b | busbw at 256 MiB, GB/s | |
-| c | time = 2(p − 1)/p × 268 MB ÷ busbw, in ms | |
+| a | busbw with P2P (D3-b, if P2P is allowed), GB/s | |
+| b | busbw without P2P (D3-c), GB/s | |
+| c | time at 256 MiB for each = 268 MB ÷ busbw, ms | |
+| d | your guess: will D3-b actually use P2P on Kaggle's VM? (yes / no, and how sure) | |
 
-> ✏️ **Prediction (busbw GB/s / time ms):**
+> ✏️ **Prediction (D3-b busbw GB/s and ms / D3-c busbw GB/s and ms):**
 >
 > ✏️ **Why, in one line:**
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
-With P2P: ~0.8 × 12 ≈ 9–10 GB/s. Without: pick the middle of 4–8. For p = 2 the ring moves exactly n bytes each way, so the time is just 268 MB ÷ busbw.
+With P2P: ~0.8 × 12 ≈ 9–10 GB/s. Without: the middle of 4–8. For step d there is no way to know without running: just commit to a guess. Cell 2 of the notebook (`nvidia-smi topo -m` and `can_device_access_peer`) settles it after the fact.
 
 </details>
 
@@ -436,7 +438,7 @@ With P2P: ~0.8 × 12 ≈ 9–10 GB/s. Without: pick the middle of 4–8. For p =
 **Given.**
 - A tiny all-reduce on GPUs pays a kernel launch (~5–10 µs, Week 1) plus NCCL's own handshake between the two GPUs over PCIe (a few µs to ~10 µs per step).
 - For p = 2 there are 2(p − 1) = 2 steps, so a tiny all-reduce ≈ 2α.
-- Your P1 busbw; β = 1 / busbw.
+- Your P1 busbw for D3-b (use the P2P number if you guessed yes in P1 d, the host-path number if no); β = 1 / busbw.
 - Crossover: 2(p − 1)·α = 2(p − 1)/p · n·β, so n = p·α/β.
 
 **Work it out.**
@@ -465,7 +467,7 @@ With α ≈ 15 µs and busbw ≈ 10 GB/s: n = 2 × 15e-6 × 10e9 ≈ 300 KB. Bel
 **Given.**
 - Gradients are fp32, one per parameter: 124,475,904 parameters (Day 1).
 - One single-GPU step at B = 4, T = 1024 with fp16 autocast + SDPA + fused AdamW, no compile ≈ 350–400 ms (Week 1: R2 was 492 ms without SDPA, R4 284 ms with compile). Day 4 measures the real number.
-- Your P1 busbw and P2 α.
+- Your P1 busbw for D3-b and your P2 α.
 
 **Work it out.**
 | step | what to compute | ✏️ your number |
@@ -491,7 +493,7 @@ With α ≈ 15 µs and busbw ≈ 10 GB/s: n = 2 × 15e-6 × 10e9 ≈ 300 KB. Bel
 ### Measured (Kaggle 2×T4, one session)
 | quantity | predicted | measured |
 |---|---|---|
-| P2P possible (`topo -m`, `can_device_access_peer`) | | |
+| P2P used in D3-b? (`topo -m`, `can_device_access_peer`) | | |
 | busbw @ 256 MiB, P2P on / `NCCL_P2P_DISABLE=1` (GB/s) | | |
 | all-reduce @ 256 MiB (ms) | | |
 | fitted α (µs) and busbw (GB/s) | | |
