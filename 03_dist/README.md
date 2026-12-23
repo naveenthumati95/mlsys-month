@@ -52,14 +52,20 @@ Saved activations = `memory_allocated` right after forward (logits dropped) minu
 ### Collectives on 2×T4 (Kaggle, Day 3)
 | | value |
 |---|---|
-| link (`nvidia-smi topo -m`, P2P) | |
-| fitted α (µs per step) / busbw (GB/s) | |
-| busbw @ 256 MiB, P2P on / off (GB/s) | |
-| crossover size (latency = bandwidth) | |
-| GPT-2 gradient all-reduce (498 MB) | |
-| ring (yours) vs NCCL @ 16 / 128 MiB | |
+| link (`nvidia-smi topo -m`, P2P) | PHB (through the CPU's host bridge), PCIe Gen3 ×16; `can_device_access_peer` True, but NCCL moved data through host memory either way |
+| fitted α (µs per step) / busbw (GB/s) | 55.6 / 4.03 (`NCCL_P2P_DISABLE=1`: 66.4 / 4.04) |
+| busbw @ 256 MiB, P2P on / off (GB/s) | 4.05 / 4.06 |
+| crossover size (latency = bandwidth) | p·α/β = 437 KiB |
+| GPT-2 gradient all-reduce (498 MB) | 124 ms, about a third of a single-GPU step |
+| `ring_all_reduce` vs NCCL @ 16 / 128 MiB | 4,501 vs 4,220 µs (+7%) / 36,734 vs 33,147 µs (+11%); 5.7× slower at 64 KiB |
+
+Kaggle, Dec 23, one session, plot [`results/allreduce.png`](results/allreduce.png). The α–β fit (relative error) is within 2% of every all-reduce from 0.5 MiB to 512 MiB. All-gather and reduce-scatter ran ~25% slower than the model's "half an all-reduce" (busbw 3.2 GB/s at 128 MiB), and at p = 2 one all-reduce (33.1 ms) beats a reduce-scatter plus an all-gather (41.5 ms).
 
 ## Gotchas
+- **Separate `isend` / `irecv` can deadlock on NCCL.** NCCL runs unbatched point-to-point ops one after another on one stream, so when both ranks send first, each send waits for a receive queued behind the other rank's send. Small chunks slip through NCCL's buffers, large ones hang (the CPU/gloo tests can't see it). Post each step's send and receive together with `dist.batch_isend_irecv`.
+- **Don't time a barrier.** A `dist.barrier()` inside the timed region is itself a tiny collective and roughly doubled small-message times on CPU. Time the call alone and take the MAX over ranks afterwards.
+- **`can_device_access_peer` True doesn't mean NCCL uses P2P.** On this PHB topology `NCCL_P2P_DISABLE=1` changed nothing; `NCCL_DEBUG=INFO` shows the transport NCCL picked.
+- **nvidia-smi reports PCIe Gen 1 on an idle T4.** The link drops to Gen 1 to save power and trains back up under load; read the max generation, not the current one, when the GPU is idle.
 - **A throwaway variable can hold GBs.** `_, loss = model(x, y)` keeps the logits ((4, 1024, 50304) fp32 = 786 MiB) alive until the next forward. The Dec 20 run had this bug; the measured column above subtracts it (raw values: 1,812.9 / 2,771.5 / 2,287.7 MiB). `mem_probe.py` now deletes the logits.
 - **cuBLAS workspaces count as allocated memory**: 8.1 MiB per thread that runs a matmul (the forward thread and autograd's backward thread), created at the first matmul.
 - **`memory_reserved` stays at the peak.** After step 2, 2.3 GB of live tensors sat in 10.0 GB reserved; nvidia-smi showed only ~139 MiB more (the CUDA context, smaller than expected thanks to lazy module loading).

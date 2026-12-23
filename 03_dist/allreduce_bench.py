@@ -169,7 +169,7 @@ def main():
 
     def record(op, n, us):
         algbw = n / (us * 1e-6) / 1e9
-        factor = {"all_reduce": 2 * (p - 1) / p}.get(op.split(":")[0], (p - 1) / p)
+        factor = 2 * (p - 1) / p if "all_reduce" in op else (p - 1) / p
         rows.append({**info, "op": op, "bytes": n, "us": round(us, 2),
                      "algbw_GBps": round(algbw, 3), "busbw_GBps": round(algbw * factor, 3)})
         print0(f"  {op:22s} {n / 2**20:10.3f} MiB  {us:11.1f} µs  algbw {algbw:7.2f}  busbw {algbw * factor:7.2f} GB/s")

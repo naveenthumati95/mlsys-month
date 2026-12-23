@@ -427,7 +427,7 @@ With P2P: ~0.8 × 12 ≈ 9–10 GB/s. Without: the middle of 4–8. For step d t
 
 </details>
 
-**After running:** measured **…** · ✏️ hit or miss:
+**After running:** measured **4.05 GB/s, 66.2 ms (D3-b) / 4.06 GB/s, 66.1 ms (D3-c)**; GPU0↔GPU1 = PHB, `can_device_access_peer` = True · ✏️ hit or miss: **a–c miss** (4.05 vs 6 GB/s, a third low; 66 vs 45 ms). **d hit**: the two runs agree within 1% from 4 MiB up, so D3-b moved its bytes through host memory just like D3-c, even though peer access is allowed. With only the CPU's host bridge (PHB) between the cards, NCCL picked the host path (`NCCL_DEBUG=INFO` prints `via SHM` instead of `via P2P/IPC`). 4 GB/s is the low end of the host-path range: every byte crosses PCIe twice and passes through the VM's memory.
 
 ---
 
@@ -456,7 +456,7 @@ With α ≈ 15 µs and busbw ≈ 10 GB/s: n = 2 × 15e-6 × 10e9 ≈ 300 KB. Bel
 
 </details>
 
-**After running:** measured **…** · ✏️ hit or miss:
+**After running:** measured **α = 55.6 µs (66.4 µs with P2P off), 4 KiB = 111 µs, crossover = 437 KiB** · ✏️ hit or miss: **miss** on all three. α is 3.7× the guess: the measured α is everything per call that does not grow with size, and on the host path that is a kernel launch plus a CPU proxy thread that hands every step over through flags in host memory, plus the stream sync the timer needs. The crossover is 2.5× too big because α came out 3.7× higher while busbw came out 1.5× lower (n = p·α·busbw). The shape is as predicted: flat at ~100–140 µs up to 64 KiB, then linear.
 
 ---
 
@@ -486,20 +486,22 @@ With α ≈ 15 µs and busbw ≈ 10 GB/s: n = 2 × 15e-6 × 10e9 ≈ 300 KB. Bel
 
 </details>
 
-**After running:** measured **…** · ✏️ hit or miss:
+**After running:** from the fit, 2α + 497.9 MB × β = **124 ms, about 33% of a ~375 ms step** (Day 4 measures the real step) · ✏️ hit or miss: **miss** (83 ms predicted), entirely from P1's busbw miss. The conclusion gets stronger: a third of the step is well worth hiding behind the ~250 ms backward.
 
 ---
 
 ### Measured (Kaggle 2×T4, one session)
 | quantity | predicted | measured |
 |---|---|---|
-| P2P used in D3-b? (`topo -m`, `can_device_access_peer`) | | |
-| busbw @ 256 MiB, P2P on / `NCCL_P2P_DISABLE=1` (GB/s) | | |
-| all-reduce @ 256 MiB (ms) | | |
-| fitted α (µs) and busbw (GB/s) | | |
-| 4 KiB all-reduce (µs), crossover size (KiB) | | |
-| all-reduce of the GPT-2 gradients (ms, from the fit) | | |
-| your ring vs NCCL @ 16 MiB and 128 MiB (µs) | | |
+| P2P used in D3-b? (`topo -m`, `can_device_access_peer`) | no (~60% sure) | no: PHB, peer access True, but D3-b = D3-c within 1% from 4 MiB up |
+| busbw @ 256 MiB, P2P on / `NCCL_P2P_DISABLE=1` (GB/s) | 6 / 6 (9.5 if P2P) | 4.05 / 4.06 |
+| all-reduce @ 256 MiB (ms) | 45 | 66.2 |
+| fitted α (µs) and busbw (GB/s) | 15 / 6 | 55.6 / 4.03 (P2P off: 66.4 / 4.04) |
+| 4 KiB all-reduce (µs), crossover size (KiB) | 31, 176 | 111, 437 |
+| all-reduce of the GPT-2 gradients (ms, from the fit) | 83 | 124 |
+| your ring vs NCCL @ 16 MiB and 128 MiB (µs) | — | 4,501 vs 4,220 (+7%) / 36,734 vs 33,147 (+11%) |
+
+Plot: [`results/allreduce.png`](results/allreduce.png). Data: [`results/allreduce.csv`](results/allreduce.csv) (both runs, the P2P-off one tagged `p2p_off`).
 
 ### Questions (closed book first, then check)
 
@@ -507,7 +509,11 @@ With α ≈ 15 µs and busbw ≈ 10 GB/s: n = 2 × 15e-6 × 10e9 ≈ 300 KB. Bel
 
 **A complete answer covers:** (a) the fitted α and busbw, and which of P1's scenarios you were in (with the `NCCL_P2P_DISABLE=1` run as evidence); (b) the crossover size and where it sits on your plot; (c) how far your ring was from NCCL at small and at large sizes, and why.
 
-> ✏️
+> ✏️ **(a)** The fit gives **α = 55.6 µs per step and busbw = 4.03 GB/s**; the `NCCL_P2P_DISABLE=1` run gives 66.4 µs and 4.04 GB/s. That is the host-memory scenario in both runs: the topology is PHB (through the CPU's host bridge), and switching P2P off changed nothing from 4 MiB up, so NCCL was not using P2P to begin with. The fit is within 2% of every point from 0.5 MiB to 512 MiB; between 64 KiB and 256 KiB the measurements sit up to 24% above it, where NCCL switches between its small-message and large-message protocols, which one (α, β) pair can't capture.
+>
+> **(b)** The crossover is p·α/β = 2 × 55.6 µs × 4.03 GB/s ≈ **437 KiB**. On the plot it is the bend: the time curve is flat (~110 µs) up to ~64 KiB and a 45° line from ~2 MiB on, and busbw reaches half its peak (~2 GB/s) at 0.5 MiB. Below it you pay mostly latency, which is why DDP sends gradients in ~25 MB buckets, ~60× past the crossover, where every all-reduce runs at nearly full busbw.
+>
+> **(c)** At 64 KiB my ring took 653 µs vs NCCL's 115 (5.7×), at 1 MiB 589 vs 379 µs (1.6×), at 16 MiB +7%, at 128 MiB +11%. Small sizes: each of the 2 ring steps is its own grouped send/recv launch, a buffer allocation and a separate add (or copy) kernel, a few hundred µs of fixed cost per step, against NCCL's one fused kernel for the whole operation. Large sizes: both are bandwidth-bound, so they converge; the leftover ~10% is the extra pass over memory (receive into a buffer, then a second kernel reads it again to add) and no pipelining, where NCCL cuts each chunk into slices and reduces each slice as it lands while the next one is in flight.
 
 **Check against:** `results/allreduce.png`, `results/allreduce.csv`.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
@@ -518,7 +524,11 @@ With α ≈ 15 µs and busbw ≈ 10 GB/s: n = 2 × 15e-6 × 10e9 ≈ 300 KB. Bel
 
 **A complete answer covers:** (a) both definitions; (b) why busbw is the number to compare with the link's bandwidth, for any p; (c) the factor for all-gather and reduce-scatter, and why it is half of all-reduce's.
 
-> ✏️
+> ✏️ **(a)** **algbw = n / t**: the size of the user's buffer divided by the time, what the caller experiences. **busbw = algbw × factor**, where the factor is the share of the buffer each rank actually has to push through its link for that operation; for all-reduce it is 2(p − 1)/p.
+>
+> **(b)** Even on a perfect ring, all-reduce algbw falls as p grows, because each rank must send 2(p − 1)/p · n, which tends to 2n. busbw multiplies that back out, so on an ideal ring it equals the per-link bandwidth for any p. That makes it the number to put next to the hardware's bandwidth (PCIe, NVLink) and to compare across different p. For p = 2 the factor is 1, so here busbw = algbw.
+>
+> **(c)** All-gather and reduce-scatter use **(p − 1)/p**, half of all-reduce's, because each is one half of the ring all-reduce: every rank sends p − 1 chunks of n/p once, instead of twice. On our run, 128 MiB all-gather: algbw 6.41 GB/s, busbw 3.21 GB/s. That is below all-reduce's 4.05: standalone all-gather and reduce-scatter came out ~25% slower than "half an all-reduce" (20.9 ms vs the model's 16.7 ms), and at p = 2 NCCL's all-reduce (33.1 ms) beats a reduce-scatter plus an all-gather run separately (41.5 ms).
 
 **Check against:** nccl-tests PERFORMANCE.md.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
