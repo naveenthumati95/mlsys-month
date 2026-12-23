@@ -412,14 +412,14 @@ The model: one ring all-reduce of n bytes over p ranks takes **T(n) = 2(p − 1)
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | busbw with P2P (D3-b, if P2P is allowed), GB/s | |
-| b | busbw without P2P (D3-c), GB/s | |
-| c | time at 256 MiB for each = 268 MB ÷ busbw, ms | |
-| d | your guess: will D3-b actually use P2P on Kaggle's VM? (yes / no, and how sure) | |
+| a | busbw with P2P (D3-b, if P2P is allowed), GB/s | ≈ 0.8 × 12 ≈ **9.5 GB/s** |
+| b | busbw without P2P (D3-c), GB/s | middle of 4–8 ≈ **6 GB/s** |
+| c | time at 256 MiB for each = 268 MB ÷ busbw, ms | 268 / 9.5 ≈ **28 ms** with P2P; 268 / 6 ≈ **45 ms** without |
+| d | your guess: will D3-b actually use P2P on Kaggle's VM? (yes / no, and how sure) | **no, ~60% sure**: on cloud VMs two GPUs usually hang off the CPU's host bridge (or different sockets), and NCCL then avoids P2P, so D3-b ≈ D3-c |
 
-> ✏️ **Prediction (D3-b busbw GB/s and ms / D3-c busbw GB/s and ms):**
+> ✏️ **Prediction (D3-b busbw GB/s and ms / D3-c busbw GB/s and ms):** D3-b ≈ 6 GB/s, 45 ms (≈ 9.5 GB/s, 28 ms if P2P turns out to work) / D3-c ≈ 6 GB/s, 45 ms
 >
-> ✏️ **Why, in one line:**
+> ✏️ **Why, in one line:** PCIe Gen3 ×16 gives ~12 GB/s; NCCL gets ~80% of it with direct GPU-to-GPU copies, but staging through host memory costs a second hop and a CPU-memory copy, roughly halving it.
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -444,11 +444,11 @@ With P2P: ~0.8 × 12 ≈ 9–10 GB/s. Without: the middle of 4–8. For step d t
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | α, µs | |
-| b | 4 KiB all-reduce ≈ 2α + 4,096·β, µs | |
-| c | crossover n = p·α/β, in KiB | |
+| a | α, µs | ~7 µs launch + ~8 µs NCCL handshake ≈ **15 µs** |
+| b | 4 KiB all-reduce ≈ 2α + 4,096·β, µs | 30 + 4,096 / 6e9 s (0.7 µs) ≈ **31 µs** |
+| c | crossover n = p·α/β, in KiB | 2 × 15e-6 s × 6e9 B/s = 180 KB ≈ **176 KiB** |
 
-> ✏️ **Prediction (α µs / 4 KiB time µs / crossover KiB):**
+> ✏️ **Prediction (α µs / 4 KiB time µs / crossover KiB):** 15 µs / 31 µs / ~176 KiB (≈ 290 KiB if P2P gives 9.5 GB/s)
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -472,13 +472,13 @@ With α ≈ 15 µs and busbw ≈ 10 GB/s: n = 2 × 15e-6 × 10e9 ≈ 300 KB. Bel
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | gradient bytes, MB | |
-| b | all-reduce time = 2α + bytes × β, ms | |
-| c | % of a ~375 ms step | |
+| a | gradient bytes, MB | 124,475,904 × 4 = **497.9 MB** |
+| b | all-reduce time = 2α + bytes × β, ms | 0.03 + 497.9 MB / 6 GB/s ≈ **83 ms** (52 ms at 9.5 GB/s) |
+| c | % of a ~375 ms step | 83 / 375 ≈ **22%** (14% with P2P) |
 
-> ✏️ **Prediction (ms / % of a step):**
+> ✏️ **Prediction (ms / % of a step):** ~83 ms, ~22% of a step (52 ms, 14% if P2P works)
 >
-> ✏️ **Is overlapping it with backward worth it, in one line:**
+> ✏️ **Is overlapping it with backward worth it, in one line:** Yes: 22% is a lot to pay in plain DDP, and backward is ~2/3 of the step (~250 ms), so there is room to hide almost all 83 ms behind it, except the last bucket.
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
