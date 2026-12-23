@@ -13,6 +13,8 @@ Days 1–2 run on one T4 through [`colab.ipynb`](colab.ipynb) (run the setup cel
 - `mlsys/gpt.py` `GPTConfig.act_ckpt` + `ckpt_bench.py` + `tests/test_act_ckpt.py`: activation recomputation, `"attn"` (only the attention core `_attn_core` is recomputed in backward) or `"full"` (every block). The tests check identical loss and gradients and that fewer bytes are saved; the bench measures saved activations, peak memory and ms/step for none / attn / full × manual / sdpa → `results/ckpt.csv`, `results/ckpt.png`. `mlsys/memcalc.py` `activation_memory` predicts the saved bytes.
 - `mlsys/dist.py`: process-group setup for torchrun (NCCL on GPUs, gloo on CPU), `reduce_scatter` that also works on gloo, and `run_workers` to start local gloo processes in tests.
 - `ring_allreduce.py` + `tests/test_ring.py`: ring all-reduce (reduce-scatter then all-gather) from `isend` / `irecv` only, checked against `dist.all_reduce` with 2 and 4 processes.
+- [`kaggle.ipynb`](kaggle.ipynb): Days 3–5 on Kaggle's 2×T4 (setup, topology check, one cell per `torchrun` run).
+- `allreduce_bench.py` + `tests/test_alphabeta.py`: all_reduce from 4 KiB to 512 MiB, all_gather and reduce_scatter, and `ring_all_reduce` vs NCCL, each timed as the slowest rank sees it; least-squares fit of the ring model T(n) = 2(p − 1)·α + 2(p − 1)/p · n·β in relative error → `results/allreduce.csv`, `results/allreduce.png`.
 
 ## Results (Tesla T4)
 
@@ -46,6 +48,16 @@ Saved activations = `memory_allocated` right after forward (logits dropped) minu
 
 ### Ring all-reduce from send/recv (Day 2)
 `ring_all_reduce` (reduce-scatter then all-gather, `isend` / `irecv` to the ring neighbours only) matches `dist.all_reduce` to ≤ 1e-6 for 2, 3, 4, 5 and 8 CPU processes (gloo) and lengths from 1 to 4,099, including lengths shorter than p and not divisible by p. Each rank sends 2(p − 1)/p · N bytes, which tends to 2N for any p, against 2(p − 1)·N through rank 0 for gather-then-broadcast. Timing on the 2×T4 link is Day 3.
+
+### Collectives on 2×T4 (Kaggle, Day 3)
+| | value |
+|---|---|
+| link (`nvidia-smi topo -m`, P2P) | |
+| fitted α (µs per step) / busbw (GB/s) | |
+| busbw @ 256 MiB, P2P on / off (GB/s) | |
+| crossover size (latency = bandwidth) | |
+| GPT-2 gradient all-reduce (498 MB) | |
+| ring (yours) vs NCCL @ 16 / 128 MiB | |
 
 ## Gotchas
 - **A throwaway variable can hold GBs.** `_, loss = model(x, y)` keeps the logits ((4, 1024, 50304) fp32 = 786 MiB) alive until the next forward. The Dec 20 run had this bug; the measured column above subtracts it (raw values: 1,812.9 / 2,771.5 / 2,287.7 MiB). `mem_probe.py` now deletes the logits.

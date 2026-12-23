@@ -387,3 +387,158 @@ Ring: 2(p − 1) steps × 2 directions × N/p. Naive: rank 0 receives p − 1 fu
 
 **Check against:** Playbook appendix A0.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+## Day 3: collectives and the α–β model on two T4s (A) → data parallelism theory (B)
+
+Code: `03_dist/allreduce_bench.py` (`time_collective`, `fit_alpha_beta`, `ring_time` + the sweep, CSV and plot), `03_dist/kaggle.ipynb`, `tests/test_alphabeta.py`.
+Setup for every card: **Kaggle, 2 × Tesla T4, NCCL, fp32 buffers, p = 2.** 1 GB = 10⁹ bytes (bandwidths), 1 MiB = 2²⁰ bytes (buffer sizes).
+The model: one ring all-reduce of n bytes over p ranks takes **T(n) = 2(p − 1)·α + 2(p − 1)/p · n·β**. For p = 2 that is **2α + n·β**.
+
+### Predictions (before running anything; cell 2's `nvidia-smi topo -m` output is allowed)
+
+#### P1 · Bus bandwidth of the 2×T4 link ⏱ 10 min
+
+**Question.** What bus bandwidth (GB/s) will `all_reduce` reach on a 256 MiB buffer, and how long (ms) will that one all-reduce take?
+
+**Given.**
+- The two T4s talk over **PCIe Gen3 ×16**: 15.75 GB/s per direction on paper, about 11–13 GB/s achievable. There is no NVLink.
+- Two scenarios. **P2P works:** the GPUs copy straight to each other over PCIe, and NCCL reaches roughly 70–85% of the achievable link. **No P2P** (the GPUs sit under different CPU sockets, or the VM blocks it): NCCL stages every chunk through host memory, roughly 4–8 GB/s.
+- `nvidia-smi topo -m`: `PIX` / `PXB` = same PCIe switch (P2P likely), `PHB` = through the CPU's host bridge (P2P often slower or off), `NODE` / `SYS` = across CPU sockets (P2P usually off). `can_device_access_peer` tells you directly.
+- For p = 2, busbw = algbw × 2(p − 1)/p = algbw. 256 MiB = 268 MB.
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | which scenario, from cell 2's output, and why | |
+| b | busbw at 256 MiB, GB/s | |
+| c | time = 2(p − 1)/p × 268 MB ÷ busbw, in ms | |
+
+> ✏️ **Prediction (busbw GB/s / time ms):**
+>
+> ✏️ **Why, in one line:**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+With P2P: ~0.8 × 12 ≈ 9–10 GB/s. Without: pick the middle of 4–8. For p = 2 the ring moves exactly n bytes each way, so the time is just 268 MB ÷ busbw.
+
+</details>
+
+**After running:** measured **…** · ✏️ hit or miss:
+
+---
+
+#### P2 · Latency α and the crossover size ⏱ 10 min
+
+**Question.** What is α (µs per ring step), what does a 4 KiB all-reduce take, and at what buffer size are the latency term and the bandwidth term equal?
+
+**Given.**
+- A tiny all-reduce on GPUs pays a kernel launch (~5–10 µs, Week 1) plus NCCL's own handshake between the two GPUs over PCIe (a few µs to ~10 µs per step).
+- For p = 2 there are 2(p − 1) = 2 steps, so a tiny all-reduce ≈ 2α.
+- Your P1 busbw; β = 1 / busbw.
+- Crossover: 2(p − 1)·α = 2(p − 1)/p · n·β, so n = p·α/β.
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | α, µs | |
+| b | 4 KiB all-reduce ≈ 2α + 4,096·β, µs | |
+| c | crossover n = p·α/β, in KiB | |
+
+> ✏️ **Prediction (α µs / 4 KiB time µs / crossover KiB):**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+With α ≈ 15 µs and busbw ≈ 10 GB/s: n = 2 × 15e-6 × 10e9 ≈ 300 KB. Below a few hundred KB, all-reduce time barely depends on size.
+
+</details>
+
+**After running:** measured **…** · ✏️ hit or miss:
+
+---
+
+#### P3 · Gradient all-reduce vs one training step ⏱ 5 min
+
+**Question.** How long does one all-reduce of all GPT-2 gradients take on the 2×T4 link, as a % of one single-GPU training step?
+
+**Given.**
+- Gradients are fp32, one per parameter: 124,475,904 parameters (Day 1).
+- One single-GPU step at B = 4, T = 1024 with fp16 autocast + SDPA + fused AdamW, no compile ≈ 350–400 ms (Week 1: R2 was 492 ms without SDPA, R4 284 ms with compile). Day 4 measures the real number.
+- Your P1 busbw and P2 α.
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | gradient bytes, MB | |
+| b | all-reduce time = 2α + bytes × β, ms | |
+| c | % of a ~375 ms step | |
+
+> ✏️ **Prediction (ms / % of a step):**
+>
+> ✏️ **Is overlapping it with backward worth it, in one line:**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+~498 MB at ~10 GB/s is ~50 ms. Compare with the backward pass, which is about 2/3 of the step: that's how much time there is to hide it behind.
+
+</details>
+
+**After running:** measured **…** · ✏️ hit or miss:
+
+---
+
+### Measured (Kaggle 2×T4, one session)
+| quantity | predicted | measured |
+|---|---|---|
+| P2P possible (`topo -m`, `can_device_access_peer`) | | |
+| busbw @ 256 MiB, P2P on / `NCCL_P2P_DISABLE=1` (GB/s) | | |
+| all-reduce @ 256 MiB (ms) | | |
+| fitted α (µs) and busbw (GB/s) | | |
+| 4 KiB all-reduce (µs), crossover size (KiB) | | |
+| all-reduce of the GPT-2 gradients (ms, from the fit) | | |
+| your ring vs NCCL @ 16 MiB and 128 MiB (µs) | | |
+
+### Questions (closed book first, then check)
+
+#### Q1 · Your α–β fit · type: explain · ⏱ 10 min
+
+**A complete answer covers:** (a) the fitted α and busbw, and which of P1's scenarios you were in (with the `NCCL_P2P_DISABLE=1` run as evidence); (b) the crossover size and where it sits on your plot; (c) how far your ring was from NCCL at small and at large sizes, and why.
+
+> ✏️
+
+**Check against:** `results/allreduce.png`, `results/allreduce.csv`.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q2 · algbw vs busbw · type: explain · ⏱ 5 min
+
+**A complete answer covers:** (a) both definitions; (b) why busbw is the number to compare with the link's bandwidth, for any p; (c) the factor for all-gather and reduce-scatter, and why it is half of all-reduce's.
+
+> ✏️
+
+**Check against:** nccl-tests PERFORMANCE.md.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q3 · Karpathy's DDP loop · type: explain · ⏱ 10 min
+
+**A complete answer covers:** (a) how each rank gets different data; (b) why gradients sync only on the last micro-step of gradient accumulation, and how that is switched off for the others; (c) why the loss is all-reduced and why that is only for logging.
+
+> ✏️
+
+**Check against:** the video, 2:46:52 → 3:10:21; the DDP design note.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q4 · Why buckets, why reverse order, why hooks? · type: explain · ⏱ 10 min
+
+**A complete answer covers:** (a) what goes wrong with one all-reduce per parameter tensor (use your α and GPT-2's ~150 parameter tensors); (b) what goes wrong with one giant bucket; (c) why buckets follow the reverse of the forward order; (d) why every rank must build the same buckets in the same order.
+
+> ✏️
+
+**Check against:** PyTorch DDP paper §3–4.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
