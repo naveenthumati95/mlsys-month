@@ -37,16 +37,52 @@ sys.path.insert(0, HERE)
 # ----------------------------------------------------------------------------- your part
 
 def time_collective(fn, *, warmup: int = 5, iters: int = 20) -> float:
-    """TODO(you)
-    What: the time of one call of fn() (a collective that every rank calls), in µs, as seen by the whole
-          group: the call isn't finished until the slowest rank is done.
-    Takes: fn       a no-argument function that launches the collective (it may return before the GPU is done)
-           warmup   calls to run first and not time
-           iters    calls to time
-    Returns: µs per call, the same number on every rank. Works on CUDA (NCCL) and on CPU (gloo).
-    Done when: pytest -q tests/test_alphabeta.py -k time
-    """
-    raise NotImplementedError
+
+    for _ in range(warmup):
+        fn()
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+    dist.barrier()
+
+    times = []
+
+    for _ in range(iters):
+        dist.barrier()
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+        start = time.perf_counter()
+
+        fn()
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+        dist.barrier()
+
+        end = time.perf_counter()
+
+        # Local elapsed time
+        elapsed = end - start
+
+        # Use a device compatible with the process group
+        device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if dist.get_backend() == "nccl"
+            else torch.device("cpu")
+        )
+
+        t = torch.tensor(elapsed, dtype=torch.float64, device=device)
+
+        # Get the slowest rank's elapsed time
+        dist.all_reduce(t, op=dist.ReduceOp.MAX)
+
+        times.append(t.item())
+
+    return sum(times) / len(times) * 1e6
 
 
 def fit_alpha_beta(sizes: list[int], times_us: list[float], p: int) -> tuple[float, float, float]:
@@ -57,9 +93,19 @@ def fit_alpha_beta(sizes: list[int], times_us: list[float], p: int) -> tuple[flo
            times_us  the measured time for each size, in µs
            p         number of ranks
     Returns: (alpha_us, beta_s_per_byte, busbw_GBps), where busbw_GBps = 1 / β in GB/s (1 GB = 1e9 bytes).
-    Done when: pytest -q tests/test_alphabeta.py -k fit
+    Least squares in relative error: the model T = a·α + b·n·β is linear in (α, β), so each size gives one row
+    [a, b·n] · [α, β] ≈ T. Dividing the row and its target by T turns "minimize the µs error" (ruled by the
+    512 MiB points, where 5% noise is thousands of µs) into "minimize the % error" (every size counts equally).
     """
-    raise NotImplementedError
+    t = torch.tensor(times_us, dtype=torch.float64)                       # measured µs
+    n = torch.tensor(sizes, dtype=torch.float64)                          # bytes
+    a = 2 * (p - 1)                                                       # ring steps: α is paid once per step
+    b = 2 * (p - 1) / p                                                   # bytes each rank sends, per buffer byte
+    A = torch.stack([torch.full_like(n, a), b * n * 1e6], dim=1)          # columns for α (µs) and β (s/byte → µs)
+    target = torch.ones_like(t)                                           # T / T = 1 for every row
+    sol = torch.linalg.lstsq(A / t[:, None], target[:, None]).solution.squeeze(1)
+    alpha_us, beta = sol[0].item(), sol[1].item()
+    return alpha_us, beta, 1 / beta / 1e9
 
 
 def ring_time(n_bytes: float, p: int, alpha_us: float, beta_s_per_byte: float, op: str = "all_reduce") -> float:
@@ -70,7 +116,11 @@ def ring_time(n_bytes: float, p: int, alpha_us: float, beta_s_per_byte: float, o
     Returns: µs.
     Done when: pytest -q tests/test_alphabeta.py -k ring_time
     """
-    raise NotImplementedError
+    t_allreduce = 2 * (p-1) * alpha_us + (2 * ((p-1) / p) * n_bytes * beta_s_per_byte) * 1e6
+    if(op == "all_reduce"):
+        return t_allreduce
+    else:
+        return t_allreduce / 2
 
 
 # ----------------------------------------------------------------------------- plumbing
