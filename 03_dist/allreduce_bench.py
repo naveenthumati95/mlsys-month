@@ -61,8 +61,6 @@ def time_collective(fn, *, warmup: int = 5, iters: int = 20) -> float:
         if torch.cuda.is_available():
             torch.cuda.synchronize()
 
-        dist.barrier()
-
         end = time.perf_counter()
 
         # Local elapsed time
