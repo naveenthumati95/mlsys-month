@@ -591,14 +591,14 @@ From Day 3 (same link): **α = 55.6 µs per ring step, busbw = 4.03 GB/s**, so o
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | the first bucket: which tensors, how many MB | |
-| b | the middle buckets: how many MB each, and how many of them | |
-| c | the last bucket: what's in it, how many MB | |
-| d | total buckets | |
+| a | the first bucket: which tensors, how many MB | `ln_f` (6 KB) + block 11's `mlp.c_proj` bias and weight: it reaches 1 MiB at the first big weight, **9.44 MB** |
+| b | the middle buckets: how many MB each, and how many of them | each closes just past 26.2 MB, so about **28.4 MB** each, roughly one block's worth: (497.9 − 9.4 − ~177) / 28.4 ≈ **11** |
+| c | the last bucket: what's in it, how many MB | the rest of block 0 (~19 MB) + `wpe` (3.15) + `wte` (154.5) = **~177 MB** |
+| d | total buckets | 1 + 11 + 1 = **13** |
 
-> ✏️ **Prediction (buckets / size of the last one, MB):**
+> ✏️ **Prediction (buckets / size of the last one, MB):** 13 buckets / ~177 MB
 >
-> ✏️ **Why, in one line:**
+> ✏️ **Why, in one line:** DDP closes a bucket once it reaches the cap, and a block (28.35 MB) is just over 25 MiB, so it's about one bucket per block, and a tensor is never split, so `wte` (154.5 MB) makes the last bucket huge.
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -626,14 +626,14 @@ The first bucket closes at the first big weight. After that a bucket closes once
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | naive: t_single + 148 × 2α + 497.9 MB / busbw, ms | |
-| b | bucketed: everything except the `wte` bucket, does it fit behind 240 ms of backward? Then t_single + the `wte` bucket's all-reduce, ms | |
-| c | DDP: same as yours, better or worse, and why (13 buckets, last one 176.6 MB with `wpe` and `wte`) | |
-| d | single, ms | |
+| a | naive: t_single + 148 × 2α + 497.9 MB / busbw, ms | 375 + 148 × 0.111 (16 ms) + 497.9 / 4.03 (124 ms) ≈ **515 ms** |
+| b | bucketed: everything except the `wte` bucket, does it fit behind 240 ms of backward? Then t_single + the `wte` bucket's all-reduce, ms | the other 343 MB take ~87 ms, far less than 240 ms, so yes. But the bucket just before `wte` (block 0's tail + `wpe`, 22 MB, ~5.5 ms) only fills at the very end too. 375 + 38 (`wte`, 154.5 MB) + ~5 ≈ **418 ms** |
+| c | DDP: same as yours, better or worse, and why (13 buckets, last one 176.6 MB with `wpe` and `wte`) | its last bucket is 176.6 MB = 44 ms instead of 38 + 5.5, so the same exposure; its reducer runs in C++ instead of Python hooks, which is worth a few ms. **≈ 415 ms, the same as yours within noise** |
+| d | single, ms | **375 ms** (given) |
 
-> ✏️ **Prediction (single / naive / bucketed / DDP, ms):**
+> ✏️ **Prediction (single / naive / bucketed / DDP, ms):** 375 / 515 / 418 / 415
 >
-> ✏️ **Why, in one line:**
+> ✏️ **Why, in one line:** naive pays the whole 124 ms (+16 ms of per-tensor latency) after backward; bucketing hides everything except `wte`'s bucket, which can't start until backward reaches the embedding, so ~40 ms stays exposed whatever you do.
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -664,14 +664,14 @@ Naive: 375 + 16 + 124 ≈ 515 ms. Bucketed: the other 343 MB take ~85 ms, well i
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | for each cap: buckets × 2α, ms | |
-| b | for each cap: the last bucket's all-reduce, ms (it is exposed) | |
-| c | for each cap: predicted step ≈ t_single + a + b, ms | |
-| d | the fastest cap, and the shape of the curve | |
+| a | for each cap: buckets × 2α, ms | 1: 5.6 · 5: 4.1 · 25: 1.4 · 100: 0.6 · 500: 0.2 |
+| b | for each cap: the last bucket's all-reduce, ms (it is exposed) | 1: 38 · 5: 39 · 25: 44 · 100: 38 · 500: 121. Plus the bucket *before* it, which also fills near the end of backward: negligible at 1–5 MiB, ~7 ms at 25, ~27 ms at 100 (a 107 MB bucket holding the first blocks) |
+| c | for each cap: predicted step ≈ t_single + a + b, ms | 1: ~420 · 5: ~420 · 25: ~427 · 100: ~441 · 500: ~496 |
+| d | the fastest cap, and the shape of the curve | **1–5 MiB, ~420 ms**, with 25 within ~2%. Not a real U on this link: flat from 1 to 25, rising at 100, a jump at 500 (a hockey stick) |
 
-> ✏️ **Prediction (fastest cap / its step time, ms / shape):**
+> ✏️ **Prediction (fastest cap / its step time, ms / shape):** 5 MiB / ~420 ms / flat 1–25 MiB, up ~20 ms at 100, up ~75 ms at 500
 >
-> ✏️ **Why, in one line:**
+> ✏️ **Why, in one line:** with α = 56 µs even 50 buckets cost only ~6 ms, so the left side barely rises; what matters is how many bytes are still waiting when backward ends, which grows with the cap (and explodes at 500, where one bucket holds 98% of the gradients).
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
