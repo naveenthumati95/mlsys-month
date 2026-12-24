@@ -46,7 +46,8 @@ def allreduce_grads(model: torch.nn.Module) -> None:
     Returns: nothing; the .grad tensors are changed in place.
     Done when: pytest -q tests/test_dp.py -k naive
     """
-    raise NotImplementedError
+    for p in model.parameters():
+        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
 
 
 class BucketedDP:
@@ -69,10 +70,65 @@ class BucketedDP:
     """
 
     def __init__(self, model: torch.nn.Module, bucket_mb: float = 25.0):
-        raise NotImplementedError
+        self.world = dist.get_world_size()
+        cap = bucket_mb * 2**20                                  # MiB -> bytes
+
+        # 1. The buckets. Reverse order of model.parameters() is roughly the order backward finishes the
+        #    gradients (last layer first), so the first bucket fills, and can be sent, as early as possible.
+        #    Every rank runs this same loop over the same model, so every rank gets the same buckets.
+        params = [p for p in model.parameters() if p.requires_grad]
+        self.buckets: list[list[torch.nn.Parameter]] = []
+        current, current_bytes = [], 0
+        for p in reversed(params):
+            nbytes = p.numel() * p.element_size()
+            if current and current_bytes + nbytes > cap:     # p doesn't fit any more: close this bucket
+                self.buckets.append(current)
+                current, current_bytes = [], 0
+            current.append(p)                                # a tensor bigger than the cap ends up alone
+            current_bytes += nbytes
+        if current:
+            self.buckets.append(current)
+
+        # 2. The bookkeeping. One flat buffer per bucket (one all-reduce per bucket instead of one per
+        #    tensor), and for each parameter: which bucket it is in and where its slice of the buffer starts.
+        self.buffers: list[torch.Tensor] = []
+        self.slot: dict[torch.nn.Parameter, tuple[int, int]] = {}    # param -> (bucket index, offset)
+        for b, bucket in enumerate(self.buckets):
+            numel = sum(p.numel() for p in bucket)
+            self.buffers.append(torch.zeros(numel, dtype=bucket[0].dtype, device=bucket[0].device))
+            offset = 0
+            for p in bucket:
+                self.slot[p] = (b, offset)
+                offset += p.numel()
+                # fires once per backward, after p.grad holds its final value for this step (for the tied
+                # wte / lm_head tensor: after BOTH uses have been added in, i.e. at the very end of backward)
+                p.register_post_accumulate_grad_hook(self._on_grad_ready)
+
+        self.missing = [len(bucket) for bucket in self.buckets]     # gradients still to arrive, per bucket
+        self.pending: list[tuple[int, dist.Work]] = []              # (bucket index, handle), in launch order
+
+    def _on_grad_ready(self, p: torch.nn.Parameter) -> None:
+        """Hook: copy p.grad into its slot; when it was the bucket's last one, start that bucket's all-reduce."""
+        b, offset = self.slot[p]
+        self.buffers[b][offset:offset + p.numel()].copy_(p.grad.view(-1))
+        self.missing[b] -= 1
+        if self.missing[b] == 0:
+            # async: returns at once with a handle; the reduction runs on NCCL's stream while backward
+            # keeps computing the earlier layers' gradients on the default stream
+            handle = dist.all_reduce(self.buffers[b], op=dist.ReduceOp.SUM, async_op=True)
+            self.pending.append((b, handle))
 
     def finish(self) -> None:
-        raise NotImplementedError
+        """After backward: wait for every bucket, average, and put the results back into .grad."""
+        for b, handle in self.pending:
+            handle.wait()                     # on GPU: makes the default stream wait for NCCL, no CPU stall
+            buf = self.buffers[b].div_(self.world)                    # sum over ranks -> average
+            for p in self.buckets[b]:
+                _, offset = self.slot[p]
+                p.grad.copy_(buf[offset:offset + p.numel()].view_as(p))
+        # ready for the next step's backward
+        self.pending = []
+        self.missing = [len(bucket) for bucket in self.buckets]
 
 
 # ----------------------------------------------------------------------------- plumbing
