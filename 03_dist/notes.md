@@ -564,3 +564,177 @@ Plot: [`results/allreduce.png`](results/allreduce.png). Data: [`results/allreduc
 
 **Check against:** PyTorch DDP paper §3–4.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+## Day 4: data parallelism built: naive vs your bucketed DP vs DDP (A) → ZeRO theory (B)
+
+Code: `03_dist/dp_train.py` (`allreduce_grads`, `BucketedDP` + the launcher), `03_dist/dp_report.py` (sweep plot + overlap stats), `03_dist/kaggle.ipynb` cells D4-a → D4-f, `tests/test_dp.py`.
+Setup for every card: **Kaggle, 2 × Tesla T4, GPT-2 small (124,475,904 params, vocab 50304), B = 4 per GPU, T = 1024, fp16 autocast + GradScaler, SDPA, fused AdamW, no compile.** Gradients are fp32 (the parameters are fp32): **497.9 MB per step.** 1 MB = 10⁶ bytes, 1 MiB = 2²⁰ bytes (bucket caps are in MiB).
+From Day 3 (same link): **α = 55.6 µs per ring step, busbw = 4.03 GB/s**, so one all-reduce of n bytes over p = 2 takes **2α + n / busbw = 0.111 ms + n / 4.03 GB/s**. All of GPT-2's gradients in one all-reduce: **124 ms.**
+
+### Predictions (before running anything: no Kaggle cell needed)
+
+#### P1 · How many buckets does DDP make? ⏱ 5 min
+
+**Question.** With DDP's defaults, how many buckets do GPT-2's gradients fall into?
+
+**Given.**
+- `bucket_cap_mb = 25` (25 MiB = 26.2 MB). DDP makes the **first** bucket only **1 MiB** (1.05 MB), so the first all-reduce can start early.
+- DDP's rule: walk the parameters in **reverse** order of `model.parameters()`, add each one to the current bucket, and **close the bucket as soon as it reaches the cap**. A tensor is never split.
+- The parameters in reverse order, with their gradient sizes:
+  - `ln_f` weight and bias: 3 KB each
+  - then each of the 12 blocks, last block first, **28.35 MB per block**, in this order: `mlp.c_proj` (bias 3 KB, weight **9.44 MB**), `mlp.c_fc` (bias 12 KB, weight **9.44 MB**), `ln_2` (2 × 3 KB), `attn.c_proj` (bias 3 KB, weight **2.36 MB**), `attn.c_attn` (bias 9 KB, weight **7.08 MB**), `ln_1` (2 × 3 KB)
+  - `wpe`: **3.15 MB**
+  - `wte`: **154.5 MB** (shared with `lm_head`, listed once)
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | the first bucket: which tensors, how many MB | |
+| b | the middle buckets: how many MB each, and how many of them | |
+| c | the last bucket: what's in it, how many MB | |
+| d | total buckets | |
+
+> ✏️ **Prediction (buckets / size of the last one, MB):**
+>
+> ✏️ **Why, in one line:**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+The first bucket closes at the first big weight. After that a bucket closes once it reaches 26.2 MB, which takes a little less than one block (28.35 MB), so each block's tensors spill a little into the next bucket: roughly one bucket per block. Whatever is left at the end (the tail of block 0, `wpe` and `wte`) is the last bucket.
+
+</details>
+
+**After running:** measured **…** · ✏️ hit or miss:
+
+---
+
+#### P2 · Step time: single vs naive DP vs your bucketed DP vs DDP ⏱ 10 min
+
+**Question.** What is the time per step (ms) of each of the four modes?
+
+**Given.**
+- **t_single ≈ 375 ms**: one T4 on this recipe, without compile. It comes from the Week 1 ladder: R2 (fp16 + GradScaler) was 492 ms, then SDPA (÷1.11), vocab 50304 (÷1.07) and fused AdamW (÷1.09). Kaggle's T4s can be ±10% off Colab's.
+- Every DP mode does the same compute per GPU as single (B = 4 each), plus communication.
+- Of t_single, about **240 ms is backward**, about 120 ms forward, and about 15 ms the optimizer step.
+- **Naive:** one all-reduce per parameter tensor (148 tensors) after backward, nothing overlapped.
+- **Bucketed (yours, 25 MiB):** 17 buckets. A bucket is all-reduced as soon as its last gradient is ready, while backward goes on. One all-reduce runs at a time, in launch order.
+- **The catch:** `wte` is shared with `lm_head`, so its gradient is finished only when backward reaches the embedding, which is the very end of backward. Its bucket (154.5 MB, alone at 25 MiB) cannot start before backward ends.
+- Assume communication that runs during backward costs nothing extra (the trace will tell you if that's true).
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | naive: t_single + 148 × 2α + 497.9 MB / busbw, ms | |
+| b | bucketed: everything except the `wte` bucket, does it fit behind 240 ms of backward? Then t_single + the `wte` bucket's all-reduce, ms | |
+| c | DDP: same as yours, better or worse, and why (13 buckets, last one 176.6 MB with `wpe` and `wte`) | |
+| d | single, ms | |
+
+> ✏️ **Prediction (single / naive / bucketed / DDP, ms):**
+>
+> ✏️ **Why, in one line:**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+Naive: 375 + 16 + 124 ≈ 515 ms. Bucketed: the other 343 MB take ~85 ms, well inside 240 ms of backward, so only the `wte` bucket shows: 154.5 MB / 4.03 GB/s ≈ 38 ms, so ≈ 415 ms. DDP's last bucket is a bit bigger (176.6 MB ≈ 44 ms), but its reducer is C++ and it skips Python hooks; call it the same within a few %.
+
+</details>
+
+**After running:** measured **…** · ✏️ hit or miss:
+
+---
+
+#### P3 · The best bucket size ⏱ 10 min
+
+**Question.** Of `bucket_cap_mb` ∈ {1, 5, 25, 100, 500}, which gives the fastest DDP step, and what does the curve of step time against cap look like?
+
+**Given.**
+- DDP's buckets for GPT-2 at each cap (computed with DDP's own bucketing function), and the size of the **last** bucket, the one that holds `wte` and can only start after backward:
+
+  | cap (MiB) | 1 | 5 | 25 | 100 | 500 |
+  |---|---|---|---|---|---|
+  | buckets | 50 | 37 | your P1 | 5 | 2 |
+  | last bucket (MB) | 154.5 | 157.7 | 176.6 | 154.5 | 488.5 |
+
+- Each bucket costs 2α = 0.111 ms of latency plus its bytes / busbw; DDP also pays some fixed work per bucket (launching it, copying gradients in and out).
+- t_single ≈ 375 ms, backward ≈ 240 ms (P2).
+- At 500 MiB, the first bucket is the 1 MiB starter (9.4 MB, the first weight); the second holds everything else.
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | for each cap: buckets × 2α, ms | |
+| b | for each cap: the last bucket's all-reduce, ms (it is exposed) | |
+| c | for each cap: predicted step ≈ t_single + a + b, ms | |
+| d | the fastest cap, and the shape of the curve | |
+
+> ✏️ **Prediction (fastest cap / its step time, ms / shape):**
+>
+> ✏️ **Why, in one line:**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+The α part is tiny at every cap (50 × 0.111 ≈ 5.6 ms at most), so on this link the curve is set by the exposed last bucket: about 38–44 ms for 1 to 100 MiB, and about 121 ms at 500 MiB, where almost nothing can overlap. So: nearly flat from 1 to 100 MiB, then a jump at 500. If the small caps measure slower than this, that's per-bucket overhead that α doesn't count.
+
+</details>
+
+**After running:** measured **…** · ✏️ hit or miss:
+
+---
+
+### Measured (Kaggle 2×T4, one session)
+| quantity | predicted | measured |
+|---|---|---|
+| single (ms/step) | | |
+| naive DP (ms/step) | | |
+| your BucketedDP @ 25 MiB (ms/step, buckets) | | |
+| DDP @ 25 MiB (ms/step, buckets) | | |
+| DDP sweep 1 / 5 / 25 / 100 / 500 MiB (ms/step) | | |
+| all-reduce time overlapped / exposed per step, naive (ms) | | |
+| same, your BucketedDP (ms) | | |
+| same, DDP (ms) | | |
+
+### Questions (closed book first, then check)
+
+#### Q1 · Your overlap trace · type: explain · ⏱ 10 min
+
+**A complete answer covers:** (a) how much of the all-reduce time overlapped backward for naive and for bucketed (from `dp_report.py`); (b) which bucket was exposed and why that one always is; (c) how your BucketedDP compared with DDP, and one thing DDP does that yours doesn't.
+
+> ✏️
+
+**Check against:** the `dp_report.py` table; `results/dp.csv`.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q2 · Your bucket sweep · type: explain · ⏱ 10 min
+
+**A complete answer covers:** (a) the shape of the curve; (b) which side is limited by per-bucket cost (α and overhead) and which side by exposed communication; (c) whether your α–β numbers predicted the minimum, and what they missed.
+
+> ✏️
+
+**Check against:** `results/bucket_sweep.png`; P3.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q3 · ZeRO memory per GPU · type: derive · ⏱ 10 min
+
+**A complete answer covers:** (a) the four formulas (DP, ZeRO-1, ZeRO-2, ZeRO-3) for Ψ parameters with mixed precision and K = 12 bytes of optimizer state per parameter; (b) the 7.5B-parameter, 64-GPU numbers from the paper's Figure 1; (c) GPT-2 small on 2 GPUs with our fp32 recipe (16 B per parameter, from `static_memory`).
+
+> ✏️
+
+**Check against:** ZeRO paper, Figure 1.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q4 · Why ZeRO-1/2 are free and ZeRO-3 costs 1.5× · type: derive · ⏱ 5 min
+
+**A complete answer covers:** (a) the collectives each stage runs per step; (b) their volumes in units of Ψ; (c) why ZeRO-3 needs the extra all-gather in backward.
+
+> ✏️
+
+**Check against:** ZeRO paper §7.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:

@@ -15,6 +15,8 @@ Days 1–2 run on one T4 through [`colab.ipynb`](colab.ipynb) (run the setup cel
 - `ring_allreduce.py` + `tests/test_ring.py`: ring all-reduce (reduce-scatter then all-gather) from `isend` / `irecv` only, checked against `dist.all_reduce` with 2 and 4 processes.
 - [`kaggle.ipynb`](kaggle.ipynb): Days 3–5 on Kaggle's 2×T4 (setup, topology check, one cell per `torchrun` run).
 - `allreduce_bench.py` + `tests/test_alphabeta.py`: all_reduce from 4 KiB to 512 MiB, all_gather and reduce_scatter, and `ring_all_reduce` vs NCCL, each timed as the slowest rank sees it; least-squares fit of the ring model T(n) = 2(p − 1)·α + 2(p − 1)/p · n·β in relative error → `results/allreduce.csv`, `results/allreduce.png`.
+- `dp_train.py` + `tests/test_dp.py`: data parallelism on 2 GPUs, four modes on the same random-token batches: `single`, `naive` (`allreduce_grads` after backward), `bucketed` (`BucketedDP`: gradient hooks fill buckets in reverse parameter order and launch async all-reduces during backward) and `ddp` (PyTorch's DDP, `--bucket_mb`). Tests check both against one process training on the global batch (2 gloo processes). → `results/dp.csv`, `--trace` → `results/traces/dp_<mode>.json`.
+- `dp_report.py`: the DDP bucket-size sweep plot (`results/bucket_sweep.png`) and, from each trace, how much NCCL kernel time ran alongside compute kernels (overlapped) and how much alone (exposed).
 
 ## Results (Tesla T4)
 
@@ -60,6 +62,14 @@ Saved activations = `memory_allocated` right after forward (logits dropped) minu
 | `ring_all_reduce` vs NCCL @ 16 / 128 MiB | 4,501 vs 4,220 µs (+7%) / 36,734 vs 33,147 µs (+11%); 5.7× slower at 64 KiB |
 
 Kaggle, Dec 23, one session, plot [`results/allreduce.png`](results/allreduce.png). The α–β fit (relative error) is within 2% of every all-reduce from 0.5 MiB to 512 MiB. All-gather and reduce-scatter ran ~25% slower than the model's "half an all-reduce" (busbw 3.2 GB/s at 128 MiB), and at p = 2 one all-reduce (33.1 ms) beats a reduce-scatter plus an all-gather (41.5 ms).
+
+### Data parallelism on 2×T4 (Kaggle, Day 4)
+| mode | ms/step | buckets | all-reduce overlapped / exposed (ms) |
+|---|---|---|---|
+| single | | | |
+| naive | | | |
+| bucketed (25 MiB) | | | |
+| DDP (25 MiB) | | | |
 
 ## Gotchas
 - **Separate `isend` / `irecv` can deadlock on NCCL.** NCCL runs unbatched point-to-point ops one after another on one stream, so when both ranks send first, each send waits for a receive queued behind the other rank's send. Small chunks slip through NCCL's buffers, large ones hang (the CPU/gloo tests can't see it). Post each step's send and receive together with `dist.batch_isend_irecv`.
