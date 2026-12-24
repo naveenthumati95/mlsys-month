@@ -539,7 +539,11 @@ Plot: [`results/allreduce.png`](results/allreduce.png). Data: [`results/allreduc
 
 **A complete answer covers:** (a) how each rank gets different data; (b) why gradients sync only on the last micro-step of gradient accumulation, and how that is switched off for the others; (c) why the loss is all-reduced and why that is only for logging.
 
-> ✏️
+> ✏️ **(a)** `DataLoaderLite` takes the rank and the world size. Every rank reads the same token stream, but rank r starts at position B·T·r and each step jumps ahead by B·T·world_size, so the ranks take interleaved, non-overlapping slices. The global batch stays 524,288 tokens: `grad_accum_steps = total_batch_size / (B·T·world_size)`, so 2 GPUs need half as many micro-steps.
+>
+> **(b)** With gradient accumulation, DDP would all-reduce after *every* micro-step's backward, but only the gradient summed over all micro-steps is needed, so grad_accum_steps − 1 of those all-reduces are wasted (each one is ~124 ms on our link). Karpathy sets `model.require_backward_grad_sync = (micro_step == grad_accum_steps - 1)` before each backward, so the hooks only launch the all-reduce on the last micro-step; it's the same flag the official `model.no_sync()` context manager flips. Each micro-step's loss is divided by grad_accum_steps, so the accumulated sum is a mean.
+>
+> **(c)** `loss_accum` on each rank is the mean over that rank's own micro-batches only. `dist.all_reduce(loss_accum, op=dist.ReduceOp.AVG)` averages it over the ranks, so the printed loss covers the whole global batch, the same number one GPU would print. It's only for logging: `loss_accum` is detached, and the gradients that drive the update were already averaged by DDP during backward.
 
 **Check against:** the video, 2:46:52 → 3:10:21; the DDP design note.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
@@ -550,7 +554,13 @@ Plot: [`results/allreduce.png`](results/allreduce.png). Data: [`results/allreduc
 
 **A complete answer covers:** (a) what goes wrong with one all-reduce per parameter tensor (use your α and GPT-2's ~150 parameter tensors); (b) what goes wrong with one giant bucket; (c) why buckets follow the reverse of the forward order; (d) why every rank must build the same buckets in the same order.
 
-> ✏️
+> ✏️ **(a)** GPT-2 small has 148 parameter tensors (12 per block × 12 blocks, plus wte, wpe and ln_f's two; lm_head is tied to wte). One all-reduce each pays 2α = 111 µs of fixed cost, 148 times: ~16 ms of pure latency per step on top of the 124 ms bandwidth time. Worse, most tensors are tiny (a LayerNorm weight or bias is 768 × 4 B = 3 KiB), 100× below the 437 KiB crossover, so they run at under 0.1 GB/s. Every launch is also a separate kernel and a separate hand-off.
+>
+> **(b)** One bucket holding all 498 MB can only start once the *last* gradient is ready, which is the end of backward. Nothing overlaps, so the full 124 ms (about ⅓ of the step) is added after backward. Buckets of ~25 MB are big enough to sit far past the crossover (~4 GB/s) and small enough that the first ones finish while backward is still running.
+>
+> **(c)** Backward produces gradients in roughly the reverse of the forward order: the LM head and the last block first, the embeddings last. Bucketing in reverse order means the first bucket fills (and its all-reduce launches) as early as possible, while autograd still works on the earlier layers. DDP starts from the reverse of `model.parameters()` and rebuilds the buckets after the first iteration from the order the gradients actually arrived.
+>
+> **(d)** NCCL matches collectives by order, not by name: the k-th all-reduce on rank 0 is paired with the k-th on rank 1. If the ranks built different buckets or launched them in a different order, they would sum unrelated tensors (wrong gradients) or mismatched sizes (a hang). That's why bucket assignment is deterministic, why the rebuilt order is synced across ranks, and why a parameter that gets no gradient breaks things: its bucket never becomes ready, so that rank never launches the all-reduce and the others wait forever (`find_unused_parameters=True` marks such parameters ready).
 
 **Check against:** PyTorch DDP paper §3–4.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
