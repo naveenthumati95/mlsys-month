@@ -79,8 +79,10 @@ Kaggle, Dec 25, B = 4 per GPU, T = 1024, fp16 autocast, SDPA, fused AdamW, no co
 ### ZeRO-1 and a tensor-parallel MLP on 2×T4 (Kaggle, Day 5)
 | | DDP | ZeRO-1 |
 |---|---|---|
-| MiB per GPU after step 2 (fp32 + AdamW) | | |
-| ms per step | | |
+| MiB per GPU after step 2 (fp32 + AdamW) | 1,982 | 1,256 (~1,019 if the slice gradient is freed) |
+| ms per step | 1,095 | 1,190 |
+
+Kaggle, Dec 25, fp32 + AdamW, B = 4 per GPU, T = 1024. ZeRO-1 drops the Adam state to half and needs no bucket buffers, but its reduce-scatter + all-gather run after backward, so it is 95 ms slower than DDP, which overlaps the same bytes with backward.
 
 | TP MLP (B = 4, T = 1024, C = 768, fp32) | value |
 |---|---|

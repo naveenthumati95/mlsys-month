@@ -810,7 +810,7 @@ DDP: 474.8 + 949.7 + 474.8 + 48 + 16. ZeRO-1: 474.8 + 949.7 / 2 + 48 + 16 (no bu
 
 </details>
 
-**After running:** measured **…** · ✏️ hit or miss:
+**After running:** measured **DDP 1,982.4 MiB, ZeRO-1 1,255.8 MiB** per GPU (both ranks the same); peaks 7,457.5 vs 6,730.9 MiB · ✏️ hit or miss: **DDP hit** (+1%). **ZeRO-1 miss by 242 MiB**: a drop of 727 MiB (37%), not 949 (48%). The 242 MiB is one slice-sized fp32 tensor (124.5M / 2 × 4 B = 237 MiB): `step()` hands AdamW the averaged gradient as `self.local_params.grad` and never clears it, so it stays allocated until the next step. Setting it to `None` after `optimizer.step()` would give ~1,019 MiB, the predicted number.
 
 ---
 
@@ -842,7 +842,7 @@ Each collective: 249 MB at 3.2 GB/s ≈ 78 ms, so ~156 ms for both (124 ms at 4.
 
 </details>
 
-**After running:** measured **…** · ✏️ hit or miss:
+**After running:** measured **DDP 1,095.1 ms, ZeRO-1 1,189.7 ms** per step (median of 10) · ✏️ hit or miss: **hit**: DDP exactly as predicted, ZeRO-1 +1%, and the gap +95 ms vs the predicted +80. Same bytes on the wire; DDP hides all but ~65 ms behind backward, ZeRO-1's reduce-scatter + all-gather (~156 ms) all run after it.
 
 ---
 
@@ -882,9 +882,9 @@ Each collective: 249 MB at 3.2 GB/s ≈ 78 ms, so ~156 ms for both (124 ms at 4.
 ### Measured (Kaggle 2×T4, one session)
 | quantity | predicted | measured |
 |---|---|---|
-| MiB per GPU after step 2, DDP (rank 0 / rank 1) | | |
-| MiB per GPU after step 2, ZeRO-1 (rank 0 / rank 1) | | |
-| ms per step, DDP / ZeRO-1 | | |
+| MiB per GPU after step 2, DDP (rank 0 / rank 1) | 1,963 | 1,982.4 / 1,982.4 (peak 7,457.5) |
+| MiB per GPU after step 2, ZeRO-1 (rank 0 / rank 1) | 1,014 | 1,255.8 / 1,255.8 (peak 6,730.9); ~1,019 without the leftover slice gradient |
+| ms per step, DDP / ZeRO-1 | ~1,095 / ~1,175 | 1,095.1 / 1,189.7 |
 | TP MLP fwd + bwd (ms), unsplit MLP on 1 GPU (ms) | | |
 | the TP MLP's 2 all-reduces on their own (ms) | | |
 | weights per GPU, TP vs unsplit (MiB) | | |
@@ -895,7 +895,11 @@ Each collective: 249 MB at 3.2 GB/s ≈ 78 ms, so ~156 ms for both (124 ms at 4.
 
 **A complete answer covers:** (a) what a unit is and why sharding per unit matters for peak memory; (b) when weights are gathered and freed in forward and in backward; (c) how prefetching hides the all-gathers.
 
-> ✏️
+> ✏️ **(a)** A **unit** is a group of layers, usually one transformer block, whose parameters FSDP flattens into one `FlatParameter` and shards across the ranks (each rank keeps a contiguous 1/F of it, F = the sharding factor). Sharding per unit matters for peak memory because only one or two units are ever unsharded (full) at a time: peak ≈ everything sharded + the full weights of the largest unit or two, instead of the full model. It also makes every collective one large, contiguous buffer per unit, well past the latency-bound sizes.
+>
+> **(b)** Forward: just before unit i runs, **all-gather** its FlatParameter, compute, then **free** the gathered weights (reshard). Backward: just before unit i's backward, **all-gather it again**, compute the gradients, **reduce-scatter** them so each rank keeps the gradient of its own shard, then free the full weights and gradients. The optimizer then steps on the shards only. That is ZeRO-3, done per unit with flat buffers, where DeepSpeed's ZeRO-3 works parameter by parameter.
+>
+> **(c)** FSDP records the order units run in during the first iteration and issues the **next** unit's all-gather before the current unit's compute finishes, on a separate stream: forward prefetch (the next unit) and backward prefetch (the unit before, in forward order). Communication then overlaps compute. A rate limiter caps how many units can be gathered ahead, so prefetching can't bring back the memory that sharding saved.
 
 **Check against:** FSDP paper §3.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
@@ -906,7 +910,9 @@ Each collective: 249 MB at 3.2 GB/s ≈ 78 ms, so ~156 ms for both (124 ms at 4.
 
 **A complete answer covers:** (a) the memory drop measured vs P1; (b) the speed vs DDP vs P2, and the main reason for the gap.
 
-> ✏️
+> ✏️ **(a)** DDP 1,982 → ZeRO-1 1,256 MiB per GPU, a drop of 727 MiB (37%) against the predicted 949 (48%). The missing 242 MiB is the averaged slice gradient that stays attached to `local_params.grad` between steps; clear it after `optimizer.step()` and ZeRO-1 lands on ~1,019 MiB, as predicted. Peak memory dropped by the same 727 MiB (7,458 → 6,731), because the activations dominate it and ZeRO-1 doesn't touch them.
+>
+> **(b)** ZeRO-1 was 95 ms (8.6%) slower: 1,189.7 vs 1,095.1 ms, against the predicted ~80 ms. The main reason is overlap, not volume: reduce-scatter + all-gather move the same bytes as DDP's all-reduce, but this ZeRO-1 runs them after backward, so ~156 ms is exposed, while DDP leaves only ~65 ms exposed. Halving the Adam step won back only ~15 ms. Real ZeRO-1/2 implementations bucket the reduce-scatter into backward like DDP does, which removes most of that gap.
 
 **Check against:** `results/zero1.csv`.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
