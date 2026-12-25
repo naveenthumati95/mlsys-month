@@ -106,15 +106,9 @@ class ZeRO1:
 
         local_grad = torch.empty_like(self.local_params)
 
-        input_chunks = list(
-            grad_flat.chunk(self.world_size)
-        )
-
-        dist.reduce_scatter(
-            local_grad,
-            input_chunks,
-            op=dist.ReduceOp.SUM,
-        )
+        # this rank's slice of the gradient, summed over ranks (one flat tensor in, no list to pack)
+        reduce_scatter(local_grad, grad_flat)
+        del grad_flat
         local_grad.div_(self.world_size)
 
         self.optimizer.zero_grad(set_to_none=True)
@@ -123,20 +117,8 @@ class ZeRO1:
 
         self.optimizer.step()
 
-        output_chunks = [
-            torch.empty_like(self.local_params)
-            for _ in range(self.world_size)
-        ]
-
-        dist.all_gather(
-            output_chunks,
-            self.local_params,
-        )
-
-        with torch.no_grad():
-            self.flat.copy_(
-                torch.cat(output_chunks)
-            )
+        # in place: every rank's slice lands straight in self.flat (and so in the params, which are views of it)
+        all_gather(self.flat, self.local_params)
 
         for p in self.params:
             p.grad = None
