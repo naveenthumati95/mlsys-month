@@ -91,7 +91,8 @@ def overlap_stats(path: str) -> dict | None:
     kernels = [e for e in ev if e.get("cat") == "kernel" and "dur" in e]
     if not kernels:
         return None
-    steps = [e for e in ev if e.get("name", "").startswith("ProfilerStep#")]
+    # one CPU-side annotation per profiled step (the GPU-side copies, cat "gpu_user_annotation", would count twice)
+    steps = [e for e in ev if e.get("cat") == "user_annotation" and e.get("name", "").startswith("ProfilerStep#")]
     n_steps = max(1, len(steps))
     nccl = [(e["ts"], e["ts"] + e["dur"]) for e in kernels if "nccl" in e["name"].lower()]
     comp = [(e["ts"], e["ts"] + e["dur"]) for e in kernels if "nccl" not in e["name"].lower()]

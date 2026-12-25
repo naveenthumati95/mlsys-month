@@ -64,14 +64,19 @@ Saved activations = `memory_allocated` right after forward (logits dropped) minu
 Kaggle, Dec 23, one session, plot [`results/allreduce.png`](results/allreduce.png). The α–β fit (relative error) is within 2% of every all-reduce from 0.5 MiB to 512 MiB. All-gather and reduce-scatter ran ~25% slower than the model's "half an all-reduce" (busbw 3.2 GB/s at 128 MiB), and at p = 2 one all-reduce (33.1 ms) beats a reduce-scatter plus an all-gather (41.5 ms).
 
 ### Data parallelism on 2×T4 (Kaggle, Day 4)
-| mode | ms/step | buckets | all-reduce overlapped / exposed (ms) |
-|---|---|---|---|
-| single | | | |
-| naive | | | |
-| bucketed (25 MiB) | | | |
-| DDP (25 MiB) | | | |
+| mode | ms/step | all-reduces per step | all-reduce overlapped / exposed (ms) | peak MiB |
+|---|---|---|---|---|
+| single | 242.7 | — | — | 5,414 |
+| naive (`allreduce_grads`) | 369.6 | 148 | 0 / 130 | 5,414 |
+| bucketed (`BucketedDP`, 25 MiB) | **307.7** | 17 | 93 / 44 (68% overlapped) | 5,889 |
+| DDP (25 MiB) | 320.0 | 13 | 91 / 51 (64%) | 5,889 |
+
+Kaggle, Dec 25, B = 4 per GPU, T = 1024, fp16 autocast, SDPA, fused AdamW, no compile. Bucketing + overlap cuts the communication cost from +127 ms to +65 ms per step. What's left: the bucket holding the tied `wte` (154.5 MB, 38 ms) can only start when backward ends, and compute runs ~10% slower while NCCL shares the GPU. DDP bucket sweep ([`results/bucket_sweep.png`](results/bucket_sweep.png)): 318 / 324 / 320 / 348 / 413 ms at 1 / 5 / 25 / 100 / 500 MiB, flat until the last bucket gets big.
 
 ## Gotchas
+- **A tied embedding finishes its gradient last.** `wte` is shared with `lm_head`, so its gradient is complete only when backward reaches the embedding lookup, and its 154.5 MB bucket is always exposed (38 ms here), whatever the bucket size.
+- **DDP broadcasts every buffer at every forward** (`broadcast_buffers=True`). GPT-2's 48 MiB of causal masks cost 4.5 ms per step for nothing; pass `broadcast_buffers=False` when the buffers never change.
+- **Overlap isn't free.** While NCCL kernels run, compute kernels slow down (238.5 → 261 ms per step here), because they share SMs and memory bandwidth.
 - **Separate `isend` / `irecv` can deadlock on NCCL.** NCCL runs unbatched point-to-point ops one after another on one stream, so when both ranks send first, each send waits for a receive queued behind the other rank's send. Small chunks slip through NCCL's buffers, large ones hang (the CPU/gloo tests can't see it). Post each step's send and receive together with `dist.batch_isend_irecv`.
 - **Don't time a barrier.** A `dist.barrier()` inside the timed region is itself a tiny collective and roughly doubled small-message times on CPU. Time the call alone and take the MAX over ranks afterwards.
 - **`can_device_access_peer` True doesn't mean NCCL uses P2P.** On this PHB topology `NCCL_P2P_DISABLE=1` changed nothing; `NCCL_DEBUG=INFO` shows the transport NCCL picked.

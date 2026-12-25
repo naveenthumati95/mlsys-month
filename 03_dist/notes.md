@@ -606,7 +606,7 @@ The first bucket closes at the first big weight. After that a bucket closes once
 
 </details>
 
-**After running:** measured **…** · ✏️ hit or miss:
+**After running:** measured **13 buckets** (13 NCCL all-reduces per step in the DDP trace), the last one 176.6 MB by DDP's own bucketing function · ✏️ hit or miss: **hit** on both. DDP re-buckets after the first step in the order the gradients actually arrived, and the count stayed 13.
 
 ---
 
@@ -641,7 +641,7 @@ Naive: 375 + 16 + 124 ≈ 515 ms. Bucketed: the other 343 MB take ~85 ms, well i
 
 </details>
 
-**After running:** measured **…** · ✏️ hit or miss:
+**After running:** measured **single 242.7 / naive 369.6 / bucketed 307.7 / DDP 320.0 ms** · ✏️ hit or miss: **single miss** (375 predicted, 35% slower than real): on Kaggle's T4 with torch 2.11, the no-compile fp16 + SDPA step is already as fast as Week 1's fully compiled R6 (243 ms), so scaling down from Week 1's R2 was off. The communication costs are what the card was about, and they mostly hit. **Naive hit:** +127 ms over single (predicted +140): 148 all-reduces after backward, 130 ms of NCCL time, none of it overlapped. **Bucketed: exposure hit, total miss.** The trace shows 44 ms of all-reduce running alone (predicted 38 + ~5.5), and the 38 ms of it is exactly the `wte` bucket, which starts the moment backward ends. But the step grew by 65 ms, not 44: compute kernels took 261 ms instead of 238.5 ms while NCCL ran next to them, so overlap is not free (~10% slower compute). **DDP miss on the order:** 12 ms *slower* than yours, not the same. It broadcasts the model's buffers (48 MiB of causal masks) from rank 0 at every forward, 4.5 ms per step, and its exposed time was 51 ms vs your 44.
 
 ---
 
@@ -679,21 +679,25 @@ The α part is tiny at every cap (50 × 0.111 ≈ 5.6 ms at most), so on this li
 
 </details>
 
-**After running:** measured **…** · ✏️ hit or miss:
+**After running:** measured **1: 318.1 · 5: 323.9 · 25: 320.0 · 100: 347.5 · 500: 412.6 ms** · ✏️ hit or miss: **shape hit**: a hockey stick, flat within 2% from 1 to 25 MiB, then +28 ms at 100 and +93 ms at 500 (predicted +14 and +69 relative to 25). **Fastest hit**: 1 MiB, but 1, 5 and 25 are within noise. The absolute levels are lower only because t_single was. The right arm rose faster than predicted because backward is shorter than I assumed (~160 ms, not 240), so the buckets before the last one also finish late.
 
 ---
 
 ### Measured (Kaggle 2×T4, one session)
 | quantity | predicted | measured |
 |---|---|---|
-| single (ms/step) | | |
-| naive DP (ms/step) | | |
-| your BucketedDP @ 25 MiB (ms/step, buckets) | | |
-| DDP @ 25 MiB (ms/step, buckets) | | |
-| DDP sweep 1 / 5 / 25 / 100 / 500 MiB (ms/step) | | |
-| all-reduce time overlapped / exposed per step, naive (ms) | | |
-| same, your BucketedDP (ms) | | |
-| same, DDP (ms) | | |
+| single (ms/step) | 375 | 242.7 |
+| naive DP (ms/step) | 515 | 369.6 |
+| your BucketedDP @ 25 MiB (ms/step, buckets) | 418, 17 | 307.7, 17 |
+| DDP @ 25 MiB (ms/step, buckets) | 415, 13 | 320.0, 13 |
+| DDP sweep 1 / 5 / 25 / 100 / 500 MiB (ms/step) | 420 / 420 / 427 / 441 / 496 | 318.1 / 323.9 / 320.0 / 347.5 / 412.6 |
+| all-reduce time overlapped / exposed per step, naive (ms) | 0 / 140 | 0 / 130.2 (148 all-reduces) |
+| same, your BucketedDP (ms) | ~87 / ~43 | 93.3 / 44.2 (68% overlapped; the `wte` bucket alone is 38.1) |
+| same, DDP (ms) | ~87 / ~44 | 91.3 / 51.0 (64%), + a 4.5 ms buffer broadcast per forward |
+| compute kernel time per step, naive / bucketed / DDP (ms) | (assumed equal) | 238.5 / 261.1 / 266.3 |
+| peak memory, naive / bucketed / DDP (MiB) | | 5,414 / 5,889 / 5,889 (+475 MiB = one flat copy of the gradients) |
+
+Kaggle, Dec 25, one session, commit a789092. Plot: [`results/bucket_sweep.png`](results/bucket_sweep.png). Data: [`results/dp.csv`](results/dp.csv). Overlap numbers: `python 03_dist/dp_report.py` on the traces (not committed, 7–9 MB each).
 
 ### Questions (closed book first, then check)
 
@@ -701,7 +705,11 @@ The α part is tiny at every cap (50 × 0.111 ≈ 5.6 ms at most), so on this li
 
 **A complete answer covers:** (a) how much of the all-reduce time overlapped backward for naive and for bucketed (from `dp_report.py`); (b) which bucket was exposed and why that one always is; (c) how your BucketedDP compared with DDP, and one thing DDP does that yours doesn't.
 
-> ✏️
+> ✏️ **(a)** Naive: 148 all-reduces per step (one per parameter tensor), 130 ms of NCCL time, **0% overlapped**: all of it runs after backward. Bucketed (yours, 25 MiB): 17 all-reduces, 137.5 ms of NCCL time, **93 ms (68%) overlapped** with compute and 44 ms exposed. DDP: 13 all-reduces plus one buffer broadcast, 142 ms, 91 ms (64%) overlapped, 51 ms exposed.
+>
+> **(b)** The exposed one is the **last bucket, the one holding `wte`** (154.5 MB, alone in your buckets): its all-reduce starts when backward ends and takes 38.1 ms, nearly all of the 44 ms. It's always exposed because `wte` is tied to `lm_head`: its gradient gets one contribution at the start of backward (the LM head) and one at the very end (the embedding lookup), and the hook fires only after the second. And more generally, the last bucket to fill has no backward work left to hide behind. At 4 GB/s that's ≥ 38 ms whatever the bucket size.
+>
+> **(c)** Yours: 307.7 ms, DDP: 320.0 ms, so yours was 12 ms faster. DDP broadcasts every buffer from rank 0 at each forward (`broadcast_buffers=True`): here that's 48 MiB of causal masks that never change, 4.5 ms per step (`broadcast_buffers=False` would drop it). Things DDP does that yours doesn't: rebuilds its buckets after the first step in the order gradients actually arrived; handles parameters that get no gradient (`find_unused_parameters`); `no_sync()` for gradient accumulation; `gradient_as_bucket_view` to skip the copy into the bucket; communication hooks (e.g. fp16 compression of the buckets). Both pay the same +475 MiB of peak memory for the flat buffers. And for both, overlap isn't free: compute kernels took ~23–28 ms longer while NCCL ran next to them (NCCL's kernels hold SMs and memory bandwidth), so step ≈ 243 + 44 exposed + 23 slowdown ≈ 310 ms.
 
 **Check against:** the `dp_report.py` table; `results/dp.csv`.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
@@ -712,7 +720,11 @@ The α part is tiny at every cap (50 × 0.111 ≈ 5.6 ms at most), so on this li
 
 **A complete answer covers:** (a) the shape of the curve; (b) which side is limited by per-bucket cost (α and overhead) and which side by exposed communication; (c) whether your α–β numbers predicted the minimum, and what they missed.
 
-> ✏️
+> ✏️ **(a)** A hockey stick, not a U: 318 / 324 / 320 ms at 1 / 5 / 25 MiB (flat within 2%), then 348 at 100 and 413 at 500.
+>
+> **(b)** The small-cap side is limited by the per-bucket cost: 50 buckets × 2α is only ~5.6 ms on this link, and DDP's per-bucket overhead didn't show either, so that arm stays flat. The large-cap side is exposure-bound: at 100 MiB a 107 MB bucket of the first blocks also fills near the end of backward, and at 500 MiB the second bucket holds 488.5 MB (98% of the gradients), ~121 ms of all-reduce that can only start after backward.
+>
+> **(c)** Yes for the shape and the minimum region (1–25 MiB, flat). It missed the levels (t_single was 243 ms, not 375, and the ~10% compute slowdown under overlap isn't in the model) and the steepness of the right arm (+28 / +93 ms vs +14 / +69): backward is ~160 ms, not 240, so the second-to-last bucket has less time to finish behind it. On a fast link with a small α the left arm stays flat like here; with a slow, high-latency link (many nodes over Ethernet) it would rise and give the real U.
 
 **Check against:** `results/bucket_sweep.png`; P3.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
