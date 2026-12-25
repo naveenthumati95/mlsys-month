@@ -735,7 +735,21 @@ Kaggle, Dec 25, one session, commit a789092. Plot: [`results/bucket_sweep.png`](
 
 **A complete answer covers:** (a) the four formulas (DP, ZeRO-1, ZeRO-2, ZeRO-3) for Ψ parameters with mixed precision and K = 12 bytes of optimizer state per parameter; (b) the 7.5B-parameter, 64-GPU numbers from the paper's Figure 1; (c) GPT-2 small on 2 GPUs with our fp32 recipe (16 B per parameter, from `static_memory`).
 
-> ✏️
+> ✏️ **(a)** Mixed precision, Ψ parameters, N_d GPUs: fp16 weights 2Ψ, fp16 gradients 2Ψ, and K = 12 bytes per parameter of fp32 optimizer state (master weights, momentum, variance, 4 B each).
+> - **DP:** (2 + 2 + K)·Ψ = 16Ψ, everything replicated.
+> - **ZeRO-1** (optimizer states sharded): 2Ψ + 2Ψ + K·Ψ / N_d
+> - **ZeRO-2** (+ gradients sharded): 2Ψ + (2 + K)·Ψ / N_d
+> - **ZeRO-3** (+ weights sharded): (2 + 2 + K)·Ψ / N_d
+>
+> **(b)** Ψ = 7.5B, N_d = 64: DP 16 × 7.5 = **120 GB**; ZeRO-1 15 + 15 + 90/64 = **31.4 GB**; ZeRO-2 15 + 105/64 = **16.6 GB**; ZeRO-3 120/64 = **1.9 GB**, the four numbers in Figure 1. The first step does most of the work because K is the biggest term; the last one is the only one that scales everything down with N_d.
+>
+> **(c)** Our fp32 recipe stores 16 B per parameter differently: weights 4, gradients 4, m and v 4 + 4 (no separate master copy), so per GPU with Ψ = 124,475,904 (474.8 MiB per 4 bytes) and N_d = 2:
+> - DP: 474.8 + 474.8 + 949.7 = **1,899 MiB** (+ 48 MiB of mask buffers = 1,947 MiB, Day 1's measured static memory)
+> - ZeRO-1: 474.8 + 474.8 + 949.7 / 2 = **1,424 MiB** (−475)
+> - ZeRO-2: 474.8 + (474.8 + 949.7) / 2 = **1,187 MiB** (−712)
+> - ZeRO-3: 1,899 / 2 = **950 MiB** (−950)
+>
+> For GPT-2 small that's small next to the activations (~3.1 GiB at B = 4 with SDPA, Day 2), which ZeRO doesn't touch: ZeRO is for when the *model state* doesn't fit, recomputation is for when the activations don't.
 
 **Check against:** ZeRO paper, Figure 1.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
@@ -746,7 +760,14 @@ Kaggle, Dec 25, one session, commit a789092. Plot: [`results/bucket_sweep.png`](
 
 **A complete answer covers:** (a) the collectives each stage runs per step; (b) their volumes in units of Ψ; (c) why ZeRO-3 needs the extra all-gather in backward.
 
-> ✏️
+> ✏️ **(a)** Per step:
+> - **DP:** one all-reduce of the gradients (which a ring does as reduce-scatter + all-gather).
+> - **ZeRO-1 and ZeRO-2:** **reduce-scatter** the gradients (each rank receives the summed gradient of its own shard only), each rank updates its shard of the weights with its shard of the optimizer state, then **all-gather** the updated weights so every rank has the full model again. ZeRO-2 also frees the gradients it doesn't own as soon as their bucket is reduced.
+> - **ZeRO-3:** **all-gather** each layer's weights just before its forward (and free them after), **all-gather** them again just before its backward, and **reduce-scatter** the gradients. No final all-gather: each rank only ever keeps its own shard.
+>
+> **(b)** Each of reduce-scatter and all-gather moves about Ψ per rank (exactly (N_d − 1)/N_d · Ψ). DP: Ψ + Ψ = **2Ψ**. ZeRO-1/2: reduce-scatter Ψ + all-gather Ψ = **2Ψ**, the same, only split differently around the optimizer step, so they're free. ZeRO-3: forward all-gather Ψ + backward all-gather Ψ + reduce-scatter Ψ = **3Ψ = 1.5× DP**.
+>
+> **(c)** Backward needs the weights again: the gradient with respect to a layer's input is dY·Wᵀ. ZeRO-3's whole saving comes from dropping the non-owned weights right after each layer's forward, so by backward they're gone and must be gathered a second time. Keeping them from forward would bring back the full copy of the weights that ZeRO-3 exists to remove.
 
 **Check against:** ZeRO paper §7.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
