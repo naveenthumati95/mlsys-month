@@ -54,10 +54,92 @@ class ZeRO1:
     """
 
     def __init__(self, params, lr: float, betas=(0.9, 0.95), eps: float = 1e-8, weight_decay: float = 0.0):
-        raise NotImplementedError
+        self.params = list(params)
+        self.weight_decay = weight_decay
+        self.rank = dist.get_rank()
+        self.world_size = dist.get_world_size()
+
+        self.sizes = [p.numel() for p in self.params]
+        self.numels = sum(self.sizes)
+
+        self.n = (self.numels + self.world_size - 1) // self.world_size
+        self.padded_numel = self.n * self.world_size
+
+        device = self.params[0].device
+        self.flat = torch.zeros(
+            self.padded_numel,
+            dtype=torch.float32,
+            device=device,
+        )
+
+        with torch.no_grad():
+            offset = 0
+            for p, size in zip(self.params, self.sizes):
+                self.flat[offset:offset+size].copy_(p.data.reshape(-1))
+                p.data = self.flat[offset:offset + size].view_as(p)
+                offset += size
+
+        start = self.rank * self.n
+        end = start + self.n
+
+        self.local_params = self.flat[start:end]
+
+        self.optimizer = torch.optim.AdamW(
+            [self.local_params],
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay
+        )
 
     def step(self) -> None:
-        raise NotImplementedError
+        grad_flat = torch.zeros_like(self.flat)
+
+        offset = 0
+        with torch.no_grad():
+            for p, size in zip(self.params, self.sizes):
+                if p.grad is not None:
+                    grad_flat[offset:offset + size].copy_(
+                        p.grad.detach().reshape(-1)
+                    )
+                offset += size
+
+        local_grad = torch.empty_like(self.local_params)
+
+        input_chunks = list(
+            grad_flat.chunk(self.world_size)
+        )
+
+        dist.reduce_scatter(
+            local_grad,
+            input_chunks,
+            op=dist.ReduceOp.SUM,
+        )
+        local_grad.div_(self.world_size)
+
+        self.optimizer.zero_grad(set_to_none=True)
+
+        self.local_params.grad = local_grad
+
+        self.optimizer.step()
+
+        output_chunks = [
+            torch.empty_like(self.local_params)
+            for _ in range(self.world_size)
+        ]
+
+        dist.all_gather(
+            output_chunks,
+            self.local_params,
+        )
+
+        with torch.no_grad():
+            self.flat.copy_(
+                torch.cat(output_chunks)
+            )
+
+        for p in self.params:
+            p.grad = None
 
 
 # ----------------------------------------------------------------------------- plumbing
