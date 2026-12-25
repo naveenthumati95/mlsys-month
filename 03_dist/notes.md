@@ -795,14 +795,14 @@ From Day 3 (same link): **α = 55.6 µs per ring step, all-reduce busbw = 4.03 G
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | DDP per GPU, MiB | |
-| b | ZeRO-1 per GPU, MiB | |
-| c | the drop, MiB and % | |
-| d | ZeRO-1 per GPU and the drop vs DDP with p = 8 (on paper) | |
+| a | DDP per GPU, MiB | 474.8 (weights) + 949.7 (m, v) + 474.8 (buckets) + 48 + 16 ≈ **1,963 MiB** |
+| b | ZeRO-1 per GPU, MiB | 474.8 (weights = the flat buffer) + 474.8 (m, v for half) + 48 + 16 ≈ **1,014 MiB** |
+| c | the drop, MiB and % | 474.8 (half of Adam) + 474.8 (no bucket copy) = **949 MiB, 48%** |
+| d | ZeRO-1 per GPU and the drop vs DDP with p = 8 (on paper) | 474.8 + 949.7 / 8 + 64 ≈ **658 MiB**, a drop of 1,306 MiB = **67%** |
 
-> ✏️ **Prediction (DDP MiB / ZeRO-1 MiB / drop % / drop % at p = 8):**
+> ✏️ **Prediction (DDP MiB / ZeRO-1 MiB / drop % / drop % at p = 8):** 1,963 / 1,014 / 48% / 67%
 >
-> ✏️ **Why, in one line:**
+> ✏️ **Why, in one line:** half the drop is ZeRO-1 itself (Adam state for half the parameters), the other half is that it needs no persistent bucket buffers; the full weights stay, so ZeRO-1 can never go below one copy of them.
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -827,14 +827,14 @@ DDP: 474.8 + 949.7 + 474.8 + 48 + 16. ZeRO-1: 474.8 + 949.7 / 2 + 48 + 16 (no bu
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | ZeRO-1 communication: reduce-scatter + all-gather, ms (at 3.2 GB/s, and at 4.03 GB/s) | |
-| b | DDP's exposed communication + slowdown, ms | |
-| c | optimizer time saved by ZeRO-1, ms | |
-| d | net: ZeRO-1 minus DDP, ms per step | |
+| a | ZeRO-1 communication: reduce-scatter + all-gather, ms (at 3.2 GB/s, and at 4.03 GB/s) | each moves 497.9 / 2 = 249 MB per rank: 249 / 3.2 ≈ 78 ms, so **~156 ms** for both (124 ms at 4.03), all exposed |
+| b | DDP's exposed communication + slowdown, ms | backward is ~650 ms in fp32, so everything but the `wte` bucket hides: ~40 ms exposed + ~25 ms slowdown ≈ **65 ms** |
+| c | optimizer time saved by ZeRO-1, ms | ~30 / 2 ≈ **15 ms**, minus ~5 ms of building the flat gradient |
+| d | net: ZeRO-1 minus DDP, ms per step | 156 − 15 + 5 − 65 ≈ **+80 ms** (ZeRO-1 slower) |
 
-> ✏️ **Prediction (DDP ms / ZeRO-1 ms / difference):**
+> ✏️ **Prediction (DDP ms / ZeRO-1 ms / difference):** ~1,095 / ~1,175 / ZeRO-1 ~80 ms (7%) slower
 >
-> ✏️ **Why, in one line:**
+> ✏️ **Why, in one line:** both move the same bytes, but DDP hides almost all of them behind backward while this ZeRO-1 does all of its communication after backward; the half-size Adam step wins back only ~15 ms.
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -859,15 +859,15 @@ Each collective: 249 MB at 3.2 GB/s ≈ 78 ms, so ~156 ms for both (124 ms at 4.
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | bytes per all-reduce | |
-| b | communication, forward + backward, ms (2 × (2α + bytes / busbw)) | |
-| c | compute per GPU, forward + backward, ms | |
-| d | ratio communication / compute, on PCIe and on NVLink | |
-| e | TP MLP time (c + b) vs the unsplit MLP on one GPU (2c) | |
+| a | bytes per all-reduce | 4 · 1024 · 768 · 4 B = **12.6 MB** |
+| b | communication, forward + backward, ms (2 × (2α + bytes / busbw)) | 2 × (0.11 + 12.6 / 4.03) ≈ **6.5 ms** |
+| c | compute per GPU, forward + backward, ms | fwd 2 · 4096 · 768 · 3072 · 2 = 38.7 GFLOP, fwd + bwd ≈ 116 GFLOP, per GPU 58 GFLOP / 4 TFLOP/s ≈ **14.5 ms** |
+| d | ratio communication / compute, on PCIe and on NVLink | PCIe 6.5 / 14.5 ≈ **0.45**; NVLink 2 × (0.02 + 0.13) ≈ 0.3 ms → **0.02** |
+| e | TP MLP time (c + b) vs the unsplit MLP on one GPU (2c) | TP ≈ 14.5 + 6.5 = **21 ms** vs unsplit **29 ms**: 1.4× faster, not 2× |
 
-> ✏️ **Prediction (MB per all-reduce / comm ms / compute ms per GPU / ratio PCIe, NVLink / TP vs unsplit ms):**
+> ✏️ **Prediction (MB per all-reduce / comm ms / compute ms per GPU / ratio PCIe, NVLink / TP vs unsplit ms):** 12.6 MB / 6.5 ms / 14.5 ms / 0.45, 0.02 / 21 vs 29 ms
 >
-> ✏️ **Why, in one line:**
+> ✏️ **Why, in one line:** TP's all-reduces sit between the matmuls (nothing to hide them behind), and on PCIe each 12.6 MB one costs about a quarter of the MLP's compute; NVLink's ~25× bandwidth makes them almost free, which is why TP stays inside a node.
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
