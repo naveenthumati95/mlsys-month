@@ -6,6 +6,7 @@ Small torch.distributed helpers for Week 3. The same code runs:
   rank, world, device = setup()      # reads RANK / WORLD_SIZE / LOCAL_RANK set by torchrun
   print0("only rank 0 prints this")
   reduce_scatter(out, inp)           # NCCL's real op, or all-reduce + slice on gloo (same result)
+  all_gather(out, inp)               # out = every rank's inp, concatenated in rank order (inp may be a view of out)
   cleanup()
 
   run_workers(fn, world, *args)      # tests: start `world` gloo processes on this machine and run fn(rank, world, *args)
@@ -61,6 +62,23 @@ def reduce_scatter(output: torch.Tensor, input: torch.Tensor, op=dist.ReduceOp.S
         tmp = input.clone()
         dist.all_reduce(tmp, op=op)
         output.copy_(tmp.view(world, -1)[rank].view_as(output))
+    return output
+
+
+def all_gather(output: torch.Tensor, input: torch.Tensor) -> torch.Tensor:
+    """
+    output (world*n,) on every rank = concat over ranks of input (n,), in rank order. input may be this rank's own
+    slice of output (an in-place all-gather, what ZeRO and FSDP do). NCCL: dist.all_gather_into_tensor.
+    gloo: dist.all_gather into separate tensors, then one copy (older gloo builds lack all_gather_into_tensor).
+    """
+    world = dist.get_world_size()
+    assert output.numel() == world * input.numel(), (output.shape, input.shape, world)
+    if dist.get_backend() == "nccl":
+        dist.all_gather_into_tensor(output, input)
+    else:
+        parts = [torch.empty_like(input) for _ in range(world)]
+        dist.all_gather(parts, input.contiguous())
+        output.copy_(torch.cat(parts).view_as(output))
     return output
 
 

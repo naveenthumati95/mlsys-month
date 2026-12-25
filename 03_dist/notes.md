@@ -771,3 +771,175 @@ Kaggle, Dec 25, one session, commit a789092. Plot: [`results/bucket_sweep.png`](
 
 **Check against:** ZeRO paper §7.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+## Day 5: ZeRO-1 built (A) → tensor and sequence parallelism (B)
+
+Code: `03_dist/zero1.py` (`ZeRO1` + the DDP-vs-ZeRO-1 launcher), `03_dist/tp_mlp.py` (f, g, `ColumnParallelLinear`, `RowParallelLinear`, `TPMLP` + the launcher), `mlsys/dist.py` (`reduce_scatter`, `all_gather`), `03_dist/kaggle.ipynb` cells D5-a → D5-d, `tests/test_zero1.py`, `tests/test_tp_mlp.py`.
+Setup for every card: **Kaggle, 2 × Tesla T4, GPT-2 small (Ψ = 124,475,904 parameters), fp32 weights, grads and AdamW (m, v), SDPA, B = 4 per GPU, T = 1024.** One fp32 copy of the parameters = Ψ × 4 B = **474.8 MiB** (497.9 MB). 1 MiB = 2²⁰ bytes.
+From Day 3 (same link): **α = 55.6 µs per ring step, all-reduce busbw = 4.03 GB/s**; all-gather and reduce-scatter on their own ran slower, **busbw ≈ 3.2 GB/s** (128 MiB took 20.9 ms and 20.6 ms).
+
+### Predictions (before running anything: no Kaggle cell needed)
+
+#### P1 · Memory per GPU: DDP vs your ZeRO-1 ⏱ 10 min
+
+**Question.** After step 2's `zero_grad(set_to_none=True)`, how many MiB does each GPU hold (`memory_allocated`) with DDP and with your ZeRO-1? And what would the drop be on 8 GPUs?
+
+**Given.**
+- At that moment the gradients are gone (set to None). What's left is what each method keeps *between* steps.
+- **Every GPU, both methods:** the full fp32 weights (474.8 MiB), 48 MiB of causal-mask buffers, ~16 MiB of cuBLAS workspaces (Day 1).
+- **DDP:** AdamW's m and v for every parameter (2 × 474.8 MiB), plus its bucket buffers, which stay allocated between steps: one more fp32 copy of the gradients (474.8 MiB; Day 4 measured +475 MiB).
+- **Your ZeRO-1:** the model's weights *are* the flat buffer (views into it, no second copy; the padding is a few bytes). AdamW's m and v exist only for this rank's slice, Ψ/p parameters. The flat gradient used for the reduce-scatter is created inside `step()` and freed at the end of it.
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | DDP per GPU, MiB | |
+| b | ZeRO-1 per GPU, MiB | |
+| c | the drop, MiB and % | |
+| d | ZeRO-1 per GPU and the drop vs DDP with p = 8 (on paper) | |
+
+> ✏️ **Prediction (DDP MiB / ZeRO-1 MiB / drop % / drop % at p = 8):**
+>
+> ✏️ **Why, in one line:**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+DDP: 474.8 + 949.7 + 474.8 + 48 + 16. ZeRO-1: 474.8 + 949.7 / 2 + 48 + 16 (no bucket copy, half the Adam state). At p = 8, Adam is 949.7 / 8.
+
+</details>
+
+**After running:** measured **…** · ✏️ hit or miss:
+
+---
+
+#### P2 · ZeRO-1 step time vs DDP ⏱ 10 min
+
+**Question.** Is your ZeRO-1 step faster, slower or equal to DDP's on 2×T4, and by how many ms?
+
+**Given.**
+- One fp32 step on one T4 (forward + backward + AdamW), SDPA, B = 4, T = 1024: **≈ 1,031 ms** (Day 2, Colab). Backward is about 2/3 of the forward + backward.
+- **DDP** overlaps its all-reduce with backward. On Day 4 (fp16, a shorter backward) that left 44–51 ms exposed (the tied `wte` bucket alone is 38 ms) plus ~25 ms of compute slowed down by NCCL running alongside.
+- **Your ZeRO-1** runs everything after backward, nothing overlapped: a reduce-scatter of the 497.9 MB flat gradient, AdamW on its slice, an all-gather of the 497.9 MB of weights. Each of those collectives moves (p − 1)/p of the buffer per rank.
+- AdamW on all 124M fp32 parameters takes ~30 ms (Day 4's trace: 26 ms for fused AdamW); on half of them about half as long. Building the flat gradient and copying is a few ms.
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | ZeRO-1 communication: reduce-scatter + all-gather, ms (at 3.2 GB/s, and at 4.03 GB/s) | |
+| b | DDP's exposed communication + slowdown, ms | |
+| c | optimizer time saved by ZeRO-1, ms | |
+| d | net: ZeRO-1 minus DDP, ms per step | |
+
+> ✏️ **Prediction (DDP ms / ZeRO-1 ms / difference):**
+>
+> ✏️ **Why, in one line:**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+Each collective: 249 MB at 3.2 GB/s ≈ 78 ms, so ~156 ms for both (124 ms at 4.03), all exposed. DDP: ~70 ms. Adam saves ~15 ms. ZeRO-1 ends up roughly 60–70 ms slower: same bytes, no overlap.
+
+</details>
+
+**After running:** measured **…** · ✏️ hit or miss:
+
+---
+
+#### P3 · TP MLP: communication vs compute on 2 T4s ⏱ 15 min
+
+**Question.** For one MLP at B = 4, T = 1024, C = 768, fp32, split over 2 GPUs: how many bytes are all-reduced in forward + backward, how long does that take, and is it more or less than the MLP's compute time per GPU? And with NVLink?
+
+**Given.**
+- One all-reduce of a (B, T, C) fp32 tensor in forward (g) and one in backward (f).
+- MLP FLOPs: forward 2 · B·T · (C · 4C) · 2 (two matmuls); backward ≈ 2× forward. Split evenly over 2 GPUs.
+- T4 fp32 achieved ≈ 4 TFLOP/s.
+- NVLink: busbw ~100 GB/s, α ~10 µs.
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | bytes per all-reduce | |
+| b | communication, forward + backward, ms (2 × (2α + bytes / busbw)) | |
+| c | compute per GPU, forward + backward, ms | |
+| d | ratio communication / compute, on PCIe and on NVLink | |
+| e | TP MLP time (c + b) vs the unsplit MLP on one GPU (2c) | |
+
+> ✏️ **Prediction (MB per all-reduce / comm ms / compute ms per GPU / ratio PCIe, NVLink / TP vs unsplit ms):**
+>
+> ✏️ **Why, in one line:**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+4 · 1024 · 768 · 4 B = 12.6 MB; 2 × (0.11 + 12.6 / 4.03) ≈ 6.5 ms. FLOPs fwd = 2 · 4096 · 768 · 3072 · 2 ≈ 38.7 G, fwd + bwd ≈ 116 G, per GPU 58 G → ~14.5 ms. TP pays about 45% extra on PCIe, ~2% on NVLink.
+
+</details>
+
+**After running:** measured **…** · ✏️ hit or miss:
+
+---
+
+### Measured (Kaggle 2×T4, one session)
+| quantity | predicted | measured |
+|---|---|---|
+| MiB per GPU after step 2, DDP (rank 0 / rank 1) | | |
+| MiB per GPU after step 2, ZeRO-1 (rank 0 / rank 1) | | |
+| ms per step, DDP / ZeRO-1 | | |
+| TP MLP fwd + bwd (ms), unsplit MLP on 1 GPU (ms) | | |
+| the TP MLP's 2 all-reduces on their own (ms) | | |
+| weights per GPU, TP vs unsplit (MiB) | | |
+
+### Questions (closed book first, then check)
+
+#### Q1 · FSDP vs ZeRO-3 · type: compare · ⏱ 10 min
+
+**A complete answer covers:** (a) what a unit is and why sharding per unit matters for peak memory; (b) when weights are gathered and freed in forward and in backward; (c) how prefetching hides the all-gathers.
+
+> ✏️
+
+**Check against:** FSDP paper §3.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q2 · Your ZeRO-1 result · type: explain · ⏱ 5 min
+
+**A complete answer covers:** (a) the memory drop measured vs P1; (b) the speed vs DDP vs P2, and the main reason for the gap.
+
+> ✏️
+
+**Check against:** `results/zero1.csv`.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q3 · Why column, then row? · type: derive · ⏱ 10 min
+
+**A complete answer covers:** (a) what goes wrong if you split the first Linear by rows (GELU of a partial sum); (b) why column-then-row needs exactly one all-reduce in forward and one in backward; (c) where f and g sit and what each does in each direction.
+
+> ✏️
+
+**Check against:** Megatron-LM §3, Figure 3.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q4 · Sequence parallelism · type: explain · ⏱ 10 min
+
+**A complete answer covers:** (a) which activations TP alone leaves replicated; (b) how SP splits them; (c) why the communication volume doesn't change (all-reduce = reduce-scatter + all-gather, again).
+
+> ✏️
+
+**Check against:** Korthikanti §4.2.2; Playbook, Sequence Parallelism.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q5 · Why TP stays inside a node · type: explain · ⏱ 5 min
+
+**A complete answer covers:** (a) bytes communicated per layer per step; (b) that they're on the critical path; (c) your P3 ratio on PCIe vs NVLink.
+
+> ✏️
+
+**Check against:** `results/tp_mlp.csv`; Playbook, Tensor Parallelism.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:

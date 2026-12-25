@@ -17,6 +17,9 @@ Days 1–2 run on one T4 through [`colab.ipynb`](colab.ipynb) (run the setup cel
 - `allreduce_bench.py` + `tests/test_alphabeta.py`: all_reduce from 4 KiB to 512 MiB, all_gather and reduce_scatter, and `ring_all_reduce` vs NCCL, each timed as the slowest rank sees it; least-squares fit of the ring model T(n) = 2(p − 1)·α + 2(p − 1)/p · n·β in relative error → `results/allreduce.csv`, `results/allreduce.png`.
 - `dp_train.py` + `tests/test_dp.py`: data parallelism on 2 GPUs, four modes on the same random-token batches: `single`, `naive` (`allreduce_grads` after backward), `bucketed` (`BucketedDP`: gradient hooks fill buckets in reverse parameter order and launch async all-reduces during backward) and `ddp` (PyTorch's DDP, `--bucket_mb`). Tests check both against one process training on the global batch (2 gloo processes). → `results/dp.csv`, `--trace` → `results/traces/dp_<mode>.json`.
 - `dp_report.py`: the DDP bucket-size sweep plot (`results/bucket_sweep.png`) and, from each trace, how much NCCL kernel time ran alongside compute kernels (overlapped) and how much alone (exposed).
+- `zero1.py` + `tests/test_zero1.py`: ZeRO stage 1 from scratch (the weights live in one flat fp32 buffer; reduce-scatter the gradients, AdamW on this rank's slice, all-gather the weights), checked against plain AdamW on 2 and 3 processes; the launcher compares memory per GPU and ms per step with DDP. → `results/zero1.csv`.
+- `tp_mlp.py` + `tests/test_tp_mlp.py`: Megatron-style tensor-parallel MLP (f, column-parallel `c_fc`, GELU, row-parallel `c_proj`, g), checked against the unsplit MLP on 2 and 4 processes (output, input gradient, every weight-gradient slice); the launcher times it against the unsplit MLP on one GPU. → `results/tp_mlp.csv`.
+- `mlsys/dist.py`: `setup`, `reduce_scatter` and `all_gather` (NCCL's ops, with gloo fallbacks so every test runs on the CPU), `run_workers` for the tests.
 
 ## Results (Tesla T4)
 
@@ -72,6 +75,18 @@ Kaggle, Dec 23, one session, plot [`results/allreduce.png`](results/allreduce.pn
 | DDP (25 MiB) | 320.0 | 13 | 91 / 51 (64%) | 5,889 |
 
 Kaggle, Dec 25, B = 4 per GPU, T = 1024, fp16 autocast, SDPA, fused AdamW, no compile. Bucketing + overlap cuts the communication cost from +127 ms to +65 ms per step. What's left: the bucket holding the tied `wte` (154.5 MB, 38 ms) can only start when backward ends, and compute runs ~10% slower while NCCL shares the GPU. DDP bucket sweep ([`results/bucket_sweep.png`](results/bucket_sweep.png)): 318 / 324 / 320 / 348 / 413 ms at 1 / 5 / 25 / 100 / 500 MiB, flat until the last bucket gets big.
+
+### ZeRO-1 and a tensor-parallel MLP on 2×T4 (Kaggle, Day 5)
+| | DDP | ZeRO-1 |
+|---|---|---|
+| MiB per GPU after step 2 (fp32 + AdamW) | | |
+| ms per step | | |
+
+| TP MLP (B = 4, T = 1024, C = 768, fp32) | value |
+|---|---|
+| fwd + bwd, TP on 2 GPUs vs unsplit on 1 (ms) | |
+| its two all-reduces on their own (ms) | |
+| weights per GPU (MiB) | |
 
 ## Gotchas
 - **A tied embedding finishes its gradient last.** `wte` is shared with `lm_head`, so its gradient is complete only when backward reaches the embedding lookup, and its 154.5 MB bucket is always exposed (38 ms here), whatever the bucket size.
