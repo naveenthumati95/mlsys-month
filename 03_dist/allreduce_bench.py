@@ -6,11 +6,11 @@ Ring all-reduce over p ranks of an n-byte buffer:   T(n) = 2(p - 1)·α + 2(p - 
 All-gather and reduce-scatter are one half of it:    T(n) = (p - 1)·α + (p - 1)/p · n·β   (n = the full buffer)
 
 What it does (all ranks take part, rank 0 prints and writes):
-  1. sweeps all_reduce over fp32 buffers from 4 KiB to 512 MiB and times each size with your time_collective
+  1. sweeps all_reduce over fp32 buffers from 4 KiB to 512 MiB and times each size with time_collective
   2. times all_gather and reduce_scatter at a few sizes
-  3. times your ring_all_reduce against NCCL's all_reduce at a few sizes
-  4. fits α and β to the all_reduce sweep with your fit_alpha_beta, prints the fit and the crossover size,
-     and compares every measured point with your ring_time
+  3. times ring_all_reduce against NCCL's all_reduce at a few sizes
+  4. fits α and β to the all_reduce sweep with fit_alpha_beta, prints the fit and the crossover size,
+     and compares every measured point with ring_time
   -> results/allreduce.csv (one row per op and size) and results/allreduce.png
 
 Run from mlsys-month/:
@@ -34,7 +34,7 @@ RESULTS = os.path.join(HERE, "results")
 sys.path.insert(0, HERE)
 
 
-# ----------------------------------------------------------------------------- your part
+# ----------------------------------------------------------------------------- core
 
 def time_collective(fn, *, warmup: int = 5, iters: int = 20) -> float:
 
@@ -84,8 +84,7 @@ def time_collective(fn, *, warmup: int = 5, iters: int = 20) -> float:
 
 
 def fit_alpha_beta(sizes: list[int], times_us: list[float], p: int) -> tuple[float, float, float]:
-    """TODO(you)
-    What: the least-squares fit of the ring all-reduce model T(n) = 2(p - 1)·α + 2(p - 1)/p · n·β to measured
+    """The least-squares fit of the ring all-reduce model T(n) = 2(p - 1)·α + 2(p - 1)/p · n·β to measured
           all-reduce times, in relative error (a 10% miss at 4 KiB counts as much as a 10% miss at 512 MiB).
     Takes: sizes     buffer sizes in bytes
            times_us  the measured time for each size, in µs
@@ -107,12 +106,11 @@ def fit_alpha_beta(sizes: list[int], times_us: list[float], p: int) -> tuple[flo
 
 
 def ring_time(n_bytes: float, p: int, alpha_us: float, beta_s_per_byte: float, op: str = "all_reduce") -> float:
-    """TODO(you)
-    What: the α–β prediction, in µs, for one ring collective over p ranks on an n_bytes buffer.
+    """The α–β prediction, in µs, for one ring collective over p ranks on an n_bytes buffer.
     Takes: op  "all_reduce", "all_gather" or "reduce_scatter". For all_gather n_bytes is the gathered output,
                for reduce_scatter the full input (both p times one rank's slice).
     Returns: µs.
-    Done when: pytest -q tests/test_alphabeta.py -k ring_time
+    Tested by: pytest -q tests/test_alphabeta.py -k ring_time
     """
     t_allreduce = 2 * (p-1) * alpha_us + (2 * ((p-1) / p) * n_bytes * beta_s_per_byte) * 1e6
     if(op == "all_reduce"):
@@ -192,8 +190,8 @@ def main():
         record("reduce_scatter", n, time_collective(lambda: reduce_scatter(shard, full), warmup=w, iters=it))
         del full, shard
 
-    # 3. your ring vs NCCL
-    print0("ring_all_reduce (yours) vs dist.all_reduce:")
+    # 3. the send/recv ring vs NCCL
+    print0("ring_all_reduce (send/recv) vs dist.all_reduce:")
     from ring_allreduce import ring_all_reduce
     for n in ([2**16, 2**20] if args.quick else [2**16, 2**20, 16 * 2**20, 128 * 2**20]):
         x = torch.ones(n // 4, device=device)
@@ -204,23 +202,18 @@ def main():
 
     # 4. fit and compare
     sweep = [r for r in rows if r["op"] == "all_reduce"]
-    fit = None
-    try:
-        a_us, beta, bus = fit_alpha_beta([r["bytes"] for r in sweep], [r["us"] for r in sweep], p)
-        fit = (a_us, beta)
-        cross = a_us * 1e-6 * p / beta  # 2(p-1)α = 2(p-1)/p · n · β  ->  n = p·α/β
-        print0(f"\nfit: α = {a_us:.2f} µs per step, β = {beta:.3e} s/byte -> busbw {bus:.2f} GB/s; "
-               f"latency = bandwidth term at n ≈ {cross / 2**10:.0f} KiB")
-        for r in rows:
-            op = r["op"].split(":")[0].replace("ring_all_reduce", "all_reduce")
-            r["model_us"] = round(ring_time(r["bytes"], p, a_us, beta, op), 2)
-            r["fit_alpha_us"], r["fit_busbw_GBps"] = round(a_us, 3), round(bus, 3)
-        print0(f"{'op':22s} {'MiB':>10s} {'measured µs':>12s} {'model µs':>10s} {'err':>7s}")
-        for r in rows:
-            print0(f"{r['op']:22s} {r['bytes'] / 2**20:10.3f} {r['us']:12.1f} {r['model_us']:10.1f} "
-                   f"{100 * (r['us'] - r['model_us']) / r['model_us']:+6.0f}%")
-    except NotImplementedError:
-        print0("[allreduce_bench] fit_alpha_beta / ring_time are still TODOs: no fit, no model column.")
+    a_us, beta, bus = fit_alpha_beta([r["bytes"] for r in sweep], [r["us"] for r in sweep], p)
+    cross = a_us * 1e-6 * p / beta  # 2(p-1)α = 2(p-1)/p · n · β  ->  n = p·α/β
+    print0(f"\nfit: α = {a_us:.2f} µs per step, β = {beta:.3e} s/byte -> busbw {bus:.2f} GB/s; "
+           f"latency = bandwidth term at n ≈ {cross / 2**10:.0f} KiB")
+    for r in rows:
+        op = r["op"].split(":")[0].replace("ring_all_reduce", "all_reduce")
+        r["model_us"] = round(ring_time(r["bytes"], p, a_us, beta, op), 2)
+        r["fit_alpha_us"], r["fit_busbw_GBps"] = round(a_us, 3), round(bus, 3)
+    print0(f"{'op':22s} {'MiB':>10s} {'measured µs':>12s} {'model µs':>10s} {'err':>7s}")
+    for r in rows:
+        print0(f"{r['op']:22s} {r['bytes'] / 2**20:10.3f} {r['us']:12.1f} {r['model_us']:10.1f} "
+               f"{100 * (r['us'] - r['model_us']) / r['model_us']:+6.0f}%")
 
     if rank == 0:
         os.makedirs(os.path.dirname(args.csv) or ".", exist_ok=True)

@@ -1,11 +1,11 @@
 """
-Data parallelism on two T4s: no DP, naive DP, your bucketed + overlapped DP, and PyTorch's DDP (Week 3 Day 4).
+Data parallelism on two T4s: no DP, naive DP, a hand-written bucketed + overlapped DP, and PyTorch's DDP (Week 3 Day 4).
 
 Every rank holds the whole GPT-2 and trains on its own slice of the global batch (rank r takes rows
 r·B ... (r+1)·B - 1 of a p·B batch), then the gradients are averaged so every rank takes the same step:
   single    one process, no communication: the baseline step time
   naive     backward, then allreduce_grads(model): every gradient averaged after backward (nothing overlaps)
-  bucketed  your BucketedDP: hooks fill buckets during backward and launch async all-reduces; finish() waits
+  bucketed  BucketedDP: hooks fill buckets during backward and launch async all-reduces; finish() waits
   ddp       torch.nn.parallel.DistributedDataParallel with bucket_cap_mb = --bucket_mb
 
 The step: fp16 autocast + GradScaler on GPU (fp32 on CPU), SDPA, vocab 50304, AdamW (fused on GPU), clip 1.0,
@@ -36,23 +36,21 @@ RESULTS = os.path.join(HERE, "results")
 sys.path.insert(0, os.path.dirname(HERE))
 
 
-# ----------------------------------------------------------------------------- your part
+# ----------------------------------------------------------------------------- core
 
 def allreduce_grads(model: torch.nn.Module) -> None:
-    """TODO(you)
-    What: naive data parallelism. Called after backward on every rank: replace every parameter's .grad with
+    """Naive data parallelism. Called after backward on every rank: replace every parameter's .grad with
           its average over all ranks.
     Takes: model  whose parameters all have a .grad (the same parameters, in the same order, on every rank)
     Returns: nothing; the .grad tensors are changed in place.
-    Done when: pytest -q tests/test_dp.py -k naive
+    Tested by: pytest -q tests/test_dp.py -k naive
     """
     for p in model.parameters():
         dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
 
 
 class BucketedDP:
-    """TODO(you)
-    What: bucketed data parallelism that overlaps communication with backward, like DDP.
+    """Bucketed data parallelism that overlaps communication with backward, like DDP.
       __init__(model, bucket_mb)
           Splits the parameters into buckets, walking them in REVERSE order of model.parameters(). A bucket is
           closed when adding the next parameter would take it over bucket_mb MiB of gradient bytes; a single
@@ -66,7 +64,7 @@ class BucketedDP:
           over ranks, exactly what allreduce_grads would leave. The next step's backward must work the same way.
     Must: every rank builds the same buckets in the same order; nothing is all-reduced inside finish() itself;
           every all-reduce is launched with async_op=True.
-    Done when: pytest -q tests/test_dp.py -k bucketed
+    Tested by: pytest -q tests/test_dp.py -k bucketed
     """
 
     def __init__(self, model: torch.nn.Module, bucket_mb: float = 25.0):
@@ -180,7 +178,7 @@ def n_buckets_of(mode: str, wrapped, model) -> int | str:
 
 
 def ranks_in_sync(model) -> float:
-    """max over parameters of (largest - smallest) per-parameter sum across ranks: 0 means every rank holds the same model."""
+    """Max over parameters of (largest - smallest) per-parameter sum across ranks: 0 means every rank holds the same model."""
     v = torch.stack([p.detach().float().sum() for p in model.parameters()])
     hi, lo = v.clone(), v.clone()
     dist.all_reduce(hi, op=dist.ReduceOp.MAX)

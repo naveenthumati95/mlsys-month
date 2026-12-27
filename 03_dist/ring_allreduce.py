@@ -18,14 +18,13 @@ def cdiv(a, b):
 
 
 def ring_all_reduce(t: torch.Tensor) -> torch.Tensor:
-    """TODO(you)
-    What: sum t across all ranks, in place, using only dist.isend / dist.irecv between ring neighbours
+    """Sum t across all ranks, in place, using only dist.isend / dist.irecv between ring neighbours
           (rank r sends to (r + 1) % p and receives from (r - 1) % p).
     Takes: t  any 1-D float tensor, same length on every rank; the length need not be divisible by p
               (and may even be smaller than p).
     Returns: t itself, now holding the sum.
     Must: no dist.all_reduce or any other collective inside.
-    Done when: pytest -q tests/test_ring.py
+    Tested by: pytest -q tests/test_ring.py
     """
     r = dist.get_rank()
     p = dist.get_world_size()
@@ -86,7 +85,7 @@ def ring_all_reduce(t: torch.Tensor) -> torch.Tensor:
 
 
 def _check_and_time():
-    """torchrun entry point: compare with dist.all_reduce at a few sizes, then time both (Day 3 uses this)."""
+    """Torchrun entry point: compare with dist.all_reduce at a few sizes, then time both (Day 3 uses this)."""
     import time
 
     from mlsys.dist import cleanup, print0, setup

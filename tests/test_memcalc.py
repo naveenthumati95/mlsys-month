@@ -125,7 +125,7 @@ def _saved_float_bytes(cfg: GPTConfig, B: int, T: int) -> int:
 
 @pytest.mark.parametrize("attn", ["manual", "sdpa"])
 def test_activation_none_vs_autograd(attn):
-    """ckpt='none': your count vs what autograd really saves, within 1% (the per-row stats you ignore)."""
+    """ckpt='none': the predicted count vs what autograd really saves, within 1% (the per-row stats it ignores)."""
     cfg = GPTConfig(block_size=64, vocab_size=101, n_layer=3, n_head=4, n_embd=64, attn_impl=attn)
     B, T = 2, 64
     real = _saved_float_bytes(cfg, B, T)

@@ -1,5 +1,5 @@
 """
-Your data parallelism in 03_dist/dp_train.py: allreduce_grads (naive) and BucketedDP (bucketed + overlapped).
+Data parallelism in 03_dist/dp_train.py: allreduce_grads (naive) and BucketedDP (bucketed + overlapped).
 Every check runs 2 gloo processes on the CPU with a tiny GPT (2 layers, C = 32, vocab 64, T = 16), ~20 s.
 The reference is one process training on the whole global batch: data parallelism must give exactly that.
 Run:  pytest -q tests/test_dp.py

@@ -33,11 +33,10 @@ sys.path.insert(0, HERE)
 from mlsys.dist import all_gather, reduce_scatter  # noqa: E402  (both work on NCCL and on gloo)
 
 
-# ----------------------------------------------------------------------------- your part
+# ----------------------------------------------------------------------------- core
 
 class ZeRO1:
-    """TODO(you)
-    What: ZeRO stage 1 for a list of fp32 parameters (the same list, in the same order, on every rank).
+    """ZeRO stage 1 for a list of fp32 parameters (the same list, in the same order, on every rank).
       __init__(params, lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0)
           Lays all the parameters out, in order, in one flat fp32 buffer padded to a multiple of p, and makes every
           parameter's .data a view into it (so changing the buffer changes the model: FSDP's FlatParameter idea).
@@ -50,7 +49,7 @@ class ZeRO1:
     Must: the optimizer state covers only this rank's slice (exp_avg and exp_avg_sq of n numbers each); every rank
           ends the step with identical parameters; use reduce_scatter and all_gather from mlsys.dist (imported
           above), which also run on gloo.
-    Done when: pytest -q tests/test_zero1.py
+    Tested by: pytest -q tests/test_zero1.py
     """
 
     def __init__(self, params, lr: float, betas=(0.9, 0.95), eps: float = 1e-8, weight_decay: float = 0.0):

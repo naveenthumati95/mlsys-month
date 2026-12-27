@@ -1,5 +1,5 @@
 """
-Your tensor-parallel MLP in 03_dist/tp_mlp.py must compute exactly what the unsplit mlsys.gpt.MLP computes: the same
+The tensor-parallel MLP in 03_dist/tp_mlp.py must compute exactly what the unsplit mlsys.gpt.MLP computes: the same
 output and input gradient on every rank, and on each rank the matching block of every weight and bias gradient.
 2 and 4 gloo processes on the CPU, C = 32 (hidden 128), B = 2, T = 8, ~10 s.   Run:  pytest -q tests/test_tp_mlp.py
 """

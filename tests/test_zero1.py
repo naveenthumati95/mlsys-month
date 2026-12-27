@@ -1,5 +1,5 @@
 """
-Your ZeRO-1 in 03_dist/zero1.py: 3 AdamW steps sharded over 2 (and 3) ranks must give exactly what plain AdamW gives on one
+ZeRO-1 in 03_dist/zero1.py: 3 AdamW steps sharded over 2 (and 3) ranks must give exactly what plain AdamW gives on one
 process with the gradient averaged over the ranks, and each rank's optimizer state must cover only its slice.
 2 and 3 gloo processes on the CPU, tiny GPT (2 layers, C = 32, vocab 65, T = 16), ~10 s.   Run:  pytest -q tests/test_zero1.py
 """

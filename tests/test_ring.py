@@ -1,5 +1,5 @@
 """
-Your ring all-reduce (03_dist/ring_allreduce.py) must give exactly what dist.all_reduce gives, for any number of
+The ring all-reduce (03_dist/ring_allreduce.py) must give exactly what dist.all_reduce gives, for any number of
 processes and any length, without calling a collective. CPU, gloo, 2 and 4 local processes, ~10 s.
 Run:  pytest -q tests/test_ring.py
 """

@@ -7,7 +7,7 @@ steps (B = 4, T = 1024 by default) and records, from step 2 on (so the Adam stat
   saved_mib     fwd_end - the static memory before forward = the measured activations
   peak_mib      max_memory_allocated during the step (backward included)
   ms_step       median wall time per step
-next to your activation_memory() prediction ("pred_saved_mib"; empty until it's implemented).
+next to the activation_memory() prediction ("pred_saved_mib").
 
 Run from mlsys-month/ (Colab T4, ~3 min):
   python 03_dist/ckpt_bench.py                       # all 6 configs -> results/ckpt.csv, results/ckpt.png
@@ -43,10 +43,7 @@ def get_args():
 
 
 def predicted_saved(cfg, B, T, attn, ckpt):
-    try:
-        return activation_memory(cfg, B, T, act_bytes=4, attn=attn, ckpt=ckpt)
-    except NotImplementedError:
-        return None
+    return activation_memory(cfg, B, T, act_bytes=4, attn=attn, ckpt=ckpt)
 
 
 def run_one(args, device, attn, ckpt):

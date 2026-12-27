@@ -1,6 +1,6 @@
 """
 Training-memory calculator for GPT (Week 3). Pure arithmetic on a GPTConfig: no model is built, nothing
-touches a GPU, so the same functions answer questions about models you can't run (7B, 70B, ZeRO on 8 GPUs).
+touches a GPU, so the same functions answer questions about models that can't be run here (7B, 70B, ZeRO on 8 GPUs).
 
 Day 1: count_params, static_memory   (what stays in memory for the whole run)
 Day 2: activation_memory             (what autograd saves for backward)
@@ -18,12 +18,11 @@ def mib(n_bytes: float) -> float:
 
 
 def count_params(cfg: GPTConfig) -> dict[str, int]:
-    """TODO(you)
-    What: the number of trainable parameters of GPT(cfg), computed from the config alone
+    """The number of trainable parameters of GPT(cfg), computed from the config alone
           (never build a model), split by part.
     Returns: {"wte", "wpe", "blocks", "ln_f", "total"}, where "blocks" is all n_layer blocks together.
              lm_head is tied to wte, so it adds nothing.
-    Done when: pytest -q tests/test_memcalc.py -k count
+    Tested by: pytest -q tests/test_memcalc.py -k count
     """
     wte = cfg.vocab_size * cfg.n_embd # (V, C) embedding
     wpe = cfg.block_size * cfg.n_embd # (T, C) embedding
@@ -35,8 +34,7 @@ def count_params(cfg: GPTConfig) -> dict[str, int]:
 
 def static_memory(cfg: GPTConfig, *, param_bytes: int = 4, grad_bytes: int = 4,
                   optim_states: int = 2, optim_bytes: int = 4, master_bytes: int = 0) -> dict[str, int]:
-    """TODO(you)
-    What: the bytes that stay in memory for the whole run (everything except activations) when training
+    """The bytes that stay in memory for the whole run (everything except activations) when training
           GPT(cfg), for a precision recipe given by the arguments.
     Takes: param_bytes   bytes per weight as stored in the model (4 = fp32, 2 = bf16/fp16)
            grad_bytes    bytes per gradient element
@@ -47,7 +45,7 @@ def static_memory(cfg: GPTConfig, *, param_bytes: int = 4, grad_bytes: int = 4,
     Returns: {"weights", "grads", "optim", "master", "buffers", "total"} in bytes. "buffers" are the
              non-parameter tensors the model registers (one causal mask per attention layer), stored in the
              weights' dtype.
-    Done when: pytest -q tests/test_memcalc.py -k static
+    Tested by: pytest -q tests/test_memcalc.py -k static
     """
     cnt = count_params(cfg)
     weights = cnt["total"] * param_bytes
@@ -61,8 +59,7 @@ def static_memory(cfg: GPTConfig, *, param_bytes: int = 4, grad_bytes: int = 4,
 
 def activation_memory(cfg: GPTConfig, B: int, T: int, *, act_bytes: int = 4,
                       attn: str = "manual", ckpt: str = "none") -> dict[str, int]:
-    """TODO(you)
-    What: the bytes autograd keeps for backward at the end of one forward pass of GPT(cfg) on a (B, T) batch
+    """The bytes autograd keeps for backward at the end of one forward pass of GPT(cfg) on a (B, T) batch
           with targets (so the cross-entropy is included).
     Takes: act_bytes  bytes per element of every saved float tensor (4 = fp32)
            attn       "manual" (hand-written attention) or "sdpa" (F.scaled_dot_product_attention)
@@ -75,7 +72,7 @@ def activation_memory(cfg: GPTConfig, B: int, T: int, *, act_bytes: int = 4,
              total      blocks + lm_head
              Count float tensors only, and ignore tensors with one number per row (LayerNorm's mean and rstd,
              SDPA's logsumexp): they are tiny.
-    Done when: pytest -q tests/test_memcalc.py -k activation
+    Tested by: pytest -q tests/test_memcalc.py -k activation
     """
     if attn not in ("manual", "sdpa"):
         raise ValueError(f"Unknown attention mode: {attn}")

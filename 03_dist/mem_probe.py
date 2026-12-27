@@ -83,12 +83,8 @@ class Probe:
 
 
 def predictions(cfg: GPTConfig) -> dict[str, float | None]:
-    """Predicted allocated MiB per phase from your static_memory (None until it's implemented)."""
-    try:
-        s = static_memory(cfg)  # fp32 weights, fp32 grads, fp32 AdamW (m, v): this script's recipe
-    except NotImplementedError:
-        print("[mem_probe] static_memory() is still a TODO: the 'predicted' column stays empty.")
-        return {}
+    """Predicted allocated MiB per phase from static_memory."""
+    s = static_memory(cfg)  # fp32 weights, fp32 grads, fp32 AdamW (m, v): this script's recipe
     base = s["weights"] + s["buffers"]
     return {
         "init": mib(base),

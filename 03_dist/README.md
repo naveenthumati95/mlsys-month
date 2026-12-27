@@ -2,10 +2,10 @@
 
 Every byte of GPT-2 training memory accounted for, the α–β cost of collectives measured on two T4s, and data / ZeRO / tensor parallelism built from scratch and checked against PyTorch.
 
-**Headline:** *(filled in at the end of the week)*
+**Headline:** on GPT-2 small (fp32, B = 4, T = 1024), **activation recomputation** cuts saved activations 5,432 → 3,115 → 954 MiB (none / attention / full) for +10% / +25% time, predicted to within 0.3%. The **2×T4 link** fits T(n) = 2(p − 1)·α + 2(p − 1)/p · n·β with **α = 55.6 µs, busbw 4.03 GB/s** (within 2% from 0.5 to 512 MiB). A hand-written **bucketed, overlapped DP** hides **68%** of the gradient all-reduce and beats PyTorch DDP (307.7 vs 320.0 ms/step). **ZeRO-1** from scratch cuts memory per GPU 1,982 → 1,256 MiB (−37%; −48% with the slice gradient freed). A Megatron **TP MLP** runs 1.56× faster on 2 GPUs, with its all-reduces taking 35% of the time over PCIe.
 
 ## How to run
-Days 1–2 run on one T4 through [`colab.ipynb`](colab.ipynb) (run the setup cells, then the cells for the day). Days 3–5 run on Kaggle's 2×T4 through `kaggle.ipynb`. Every distributed function is first tested on the Mac CPU with 2–4 processes (`gloo`).
+Days 1–2 run on one T4 through [`colab.ipynb`](colab.ipynb) (run the setup cells, then the cells for the day). Days 3–5 run on Kaggle's 2×T4 through `kaggle.ipynb`. Day 6 (pipeline parallelism and the full picture) has no runs: see [`decision_table.md`](decision_table.md) and the end of [`notes.md`](notes.md). Every distributed function is first tested on the Mac CPU with 2–4 processes (`gloo`).
 
 - `mlsys/memcalc.py` + `tests/test_memcalc.py`: parameter count and static training memory (weights, grads, optimizer state, buffers) computed from a `GPTConfig` alone, checked against the real model and a real AdamW step.
 - `mem_probe.py`: two fp32 AdamW steps of GPT-2 on the GPU; `memory_allocated` / `memory_reserved` after every phase (init, forward, backward, step, zero_grad) next to the calculator's prediction → `results/mem_probe.csv`, and a snapshot for https://pytorch.org/memory_viz → `results/mem_snapshot.pickle`.
@@ -87,11 +87,14 @@ Kaggle, Dec 25, fp32 + AdamW, B = 4 per GPU, T = 1024. ZeRO-1 drops the Adam sta
 
 | TP MLP (B = 4, T = 1024, C = 768, fp32) | value |
 |---|---|
-| fwd + bwd, TP on 2 GPUs vs unsplit on 1 (ms) | |
-| its two all-reduces on their own (ms) | |
-| weights per GPU (MiB) | |
+| fwd + bwd, TP on 2 GPUs vs unsplit on 1 (ms) | 17.98 vs 28.09 (1.56×) |
+| its two all-reduces on their own (ms) | 6.33 (2 × 12.58 MB) |
+| weights per GPU (MiB) | 9.0 vs 18.0 |
+
+Kaggle, Dec 27. TP's output and input gradient match the unsplit MLP to 2.7e-6. The two all-reduces sit between the matmuls, so nothing hides them: they are 35% of the TP MLP's time on this PCIe link, which is why the speedup is 1.56× and not 2×. With NVLink (~100 GB/s) they would be ~2%.
 
 ## Gotchas
+- **A `.grad` handed to an optimizer stays allocated.** ZeRO-1 sets `local_params.grad` to the averaged slice gradient and never clears it, so 237 MiB (half the model in fp32) sits in memory between steps: 1,256 MiB measured vs 1,019 predicted. Set it to `None` after `optimizer.step()`.
 - **A tied embedding finishes its gradient last.** `wte` is shared with `lm_head`, so its gradient is complete only when backward reaches the embedding lookup, and its 154.5 MB bucket is always exposed (38 ms here), whatever the bucket size.
 - **DDP broadcasts every buffer at every forward** (`broadcast_buffers=True`). GPT-2's 48 MiB of causal masks cost 4.5 ms per step for nothing; pass `broadcast_buffers=False` when the buffers never change.
 - **Overlap isn't free.** While NCCL kernels run, compute kernels slow down (238.5 → 261 ms per step here), because they share SMs and memory bandwidth.
