@@ -923,7 +923,11 @@ Each collective: 249 MB at 3.2 GB/s ≈ 78 ms, so ~156 ms for both (124 ms at 4.
 
 **A complete answer covers:** (a) what goes wrong if you split the first Linear by rows (GELU of a partial sum); (b) why column-then-row needs exactly one all-reduce in forward and one in backward; (c) where f and g sit and what each does in each direction.
 
-> ✏️
+> ✏️ **(a)** Split `c_fc` by rows (input features) and each rank computes X_r·A_r, a *partial sum* of X·A. GELU is nonlinear, so GELU(Σ partials) ≠ Σ GELU(partials): you'd have to all-reduce **before** the GELU, a sync point in the middle of the MLP, and then `c_proj` would need its own communication too (two all-reduces in forward instead of one).
+>
+> **(b)** Column split: rank r gets whole hidden features, h_r = GELU(X·A_r), because GELU is elementwise and every rank has the full X. `c_proj` split by rows then matches exactly: Y = Σ_r h_r·B_r, each rank computes its own term, and **one all-reduce** sums them. Backward mirrors it: the output gradient dY is already on every rank (g's backward is the identity), so dh_r = dY·B_rᵀ and the weight gradients are local; only dX = Σ_r d(X·A_r)·A_rᵀ needs a sum, **one all-reduce**. So 1 + 1 per MLP, and the same for attention (QKV split by heads = column, output projection = row).
+>
+> **(c)** **f** sits before `c_fc`: identity in forward (every rank already has X), all-reduce in backward (sums the rank-partial input gradients). **g** sits after `c_proj`: all-reduce in forward (sums the partial outputs), identity in backward (the gradient of a sum with respect to each term is the incoming gradient). f and g are each other's transpose. The `c_proj` bias is added once, after g, otherwise it would be summed p times.
 
 **Check against:** Megatron-LM §3, Figure 3.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
@@ -934,7 +938,11 @@ Each collective: 249 MB at 3.2 GB/s ≈ 78 ms, so ~156 ms for both (124 ms at 4.
 
 **A complete answer covers:** (a) which activations TP alone leaves replicated; (b) how SP splits them; (c) why the communication volume doesn't change (all-reduce = reduce-scatter + all-gather, again).
 
-> ✏️
+> ✏️ **(a)** TP splits the matmuls and the attention core, but the LayerNorms, the dropouts and the residual adds work on the full (B, T, C) tensor on every rank. That's Korthikanti's **10·sbh** term in sbh(10 + 24/t + 5as/(ht)): it doesn't shrink with t, so at large t it dominates.
+>
+> **(b)** Those ops are per-token, so SP splits them along the **sequence**: each rank keeps T/t tokens of the LayerNorm / dropout / residual activations, no communication needed for them. At the borders the layout changes: going into a column-parallel matmul the rank needs the whole sequence, so an **all-gather** along T replaces f; coming out of a row-parallel matmul a **reduce-scatter** along T replaces g's all-reduce (each rank gets the summed output, only for its own T/t tokens). Backward swaps them (all-gather ↔ reduce-scatter).
+>
+> **(c)** All-reduce = reduce-scatter + all-gather (Day 2's ring is literally those two phases). TP's all-reduce at the end of one block is split into a reduce-scatter there and an all-gather at the start of the next, so each rank still sends 2(t − 1)/t · S bytes per block: same volume, and every activation is now divided by t: sbh/t · (34 + 5as/h).
 
 **Check against:** Korthikanti §4.2.2; Playbook, Sequence Parallelism.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
@@ -945,7 +953,157 @@ Each collective: 249 MB at 3.2 GB/s ≈ 78 ms, so ~156 ms for both (124 ms at 4.
 
 **A complete answer covers:** (a) bytes communicated per layer per step; (b) that they're on the critical path; (c) your P3 ratio on PCIe vs NVLink.
 
-> ✏️
+> ✏️ **(a)** Per layer per step: 4 all-reduces of a (B, T, C) tensor, 2 in forward (after attention and after the MLP, g) and 2 in backward (f). For GPT-2 at B = 4, T = 1024, fp32 that's 12.6 MB each, **50 MB per layer, 604 MB per step for 12 layers**, more than DP's whole 498 MB gradient all-reduce, and it repeats for every micro-batch.
+>
+> **(b)** They're on the **critical path**: the next layer needs the summed output (forward) or the summed input gradient (backward) before it can start, so there's no independent work to hide them behind. DP's gradient all-reduce, by contrast, overlaps the rest of backward (Day 4: 64–68% hidden).
+>
+> **(c)** P3: the MLP's two all-reduces cost 6.5 ms against 14.5 ms of compute per GPU on this PCIe link (ratio **0.45**), so the TP MLP lands at ~21 ms vs 29 ms unsplit, 1.4× instead of 2×. With NVLink (~100 GB/s) the ratio is **0.02**. Across nodes (InfiniBand, ~25–50 GB/s per GPU plus higher latency) TP would be back to PCIe-like ratios, which is why TP stays inside the NVLink domain (≤ 8 GPUs) and DP / PP cross nodes.
 
 **Check against:** `results/tp_mlp.csv`; Playbook, Tensor Parallelism.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+
+---
+
+## Day 6: pipeline parallelism, the 5D picture, and the week checkpoints
+
+Code: `03_dist/decision_table.md` (one row per parallelism scheme). No GPU runs today.
+Setup for every card: **p pipeline stages on p GPUs, the batch split into m micro-batches; one micro-batch's forward through one stage takes t_f, its backward t_b ≈ 2·t_f.**
+
+### Predictions (before running anything)
+
+#### P1 · Bubble and in-flight memory ⏱ 15 min
+
+**Question.** For p = 4 stages: what fraction of time is bubble with m = 4 and with m = 16 micro-batches (GPipe), and how many micro-batches' activations does stage 1 hold at its peak under GPipe vs 1F1B?
+
+**Given.**
+- GPipe bubble = (p − 1)/m of the ideal time m·(t_f + t_b).
+- GPipe runs all m forwards, then all m backwards.
+- 1F1B: stage s (1 = first) runs p − s warm-up forwards, then alternates one forward and one backward, then drains the remaining backwards.
+- A micro-batch's activations are held from its forward until its backward on that stage.
+
+**Work it out.**
+| step | what to compute | number |
+|---|---|---|
+| a | bubble, m = 4 and m = 16 (as a fraction of the ideal time, and of the total time) | m = 4: 3/4 = **75%** of ideal, 3/7 = **43%** of total · m = 16: 3/16 = **19%** of ideal, 3/19 = **16%** of total |
+| b | GPipe peak in-flight at stage 1 | all forwards happen before any backward: **m** (4 or 16) |
+| c | 1F1B peak in-flight at stage 1 | p − 1 warm-up forwards + 1 = **p = 4**, whatever m is (stage s holds p − s + 1: 4, 3, 2, 1) |
+| d | 1F1B timeline for p = 4, m = 8 | below |
+
+> **Prediction (bubble m = 4 / m = 16 / GPipe peak / 1F1B peak):** 75% / 19% of ideal (43% / 16% of the total) / m micro-batches / p = 4 micro-batches
+>
+> **Why, in one line:** the bubble is the fill + drain, p − 1 slots on each side no matter how the middle is ordered; 1F1B only reorders the middle so each stage frees a micro-batch's activations before taking a new one.
+
+1F1B, p = 4, m = 8, one column = t_f (a backward takes 2 columns). Simulated: 33 columns vs 24 ideal, so the bubble is 9 = (p − 1)·(t_f + t_b), 37.5% of ideal = (p − 1)/m.
+```
+stage 1 |F1|F2|F3|F4|  |  |  |  |  |  |B1|B1|F5|B2|B2|F6|B3|B3|F7|B4|B4|F8|B5|B5|  |B6|B6|  |B7|B7|  |B8|B8|
+stage 2 |  |F1|F2|F3|  |  |  |  |B1|B1|F4|B2|B2|F5|B3|B3|F6|B4|B4|F7|B5|B5|F8|B6|B6|  |B7|B7|  |B8|B8|  |  |
+stage 3 |  |  |F1|F2|  |  |B1|B1|F3|B2|B2|F4|B3|B3|F5|B4|B4|F6|B5|B5|F7|B6|B6|F8|B7|B7|  |B8|B8|  |  |  |  |
+stage 4 |  |  |  |F1|B1|B1|F2|B2|B2|F3|B3|B3|F4|B4|B4|F5|B5|B5|F6|B6|B6|F7|B7|B7|F8|B8|B8|  |  |  |  |  |  |
+```
+GPipe with the same p, m takes the same 33 columns, but stage 1 holds all 8 micro-batches before its first backward.
+
+---
+
+### Questions
+
+#### Q1 · The bubble · type: derive · ⏱ 10 min
+
+**A complete answer covers:** (a) the derivation of (p − 1)/m; (b) why 1F1B doesn't shrink the bubble but does shrink memory; (c) what interleaving changes and what it costs.
+
+> **(a)** Each stage does m forwards and m backwards: m·(t_f + t_b) of useful work. The last stage can't start until micro-batch 1 has gone through the p − 1 stages before it, (p − 1)·t_f, and the first stage finishes last, (p − 1)·t_b after the last stage's final backward. So total = (m + p − 1)·(t_f + t_b), bubble = (p − 1)·(t_f + t_b), and bubble / ideal = **(p − 1)/m**. As a share of the total it's (p − 1)/(m + p − 1).
+>
+> **(b)** 1F1B doesn't change the fill and drain: the first backward still waits for micro-batch 1 to reach the last stage, and the last backward still has to travel back through all stages. It only reorders the middle so that each stage runs a backward (freeing one micro-batch's activations) before every new forward. So stage 1 holds at most **p** micro-batches instead of **m**, and that's what lets you raise m to shrink the bubble without running out of memory.
+>
+> **(c)** Interleaving gives each GPU v non-adjacent chunks of layers (GPU 1 has layers 1–2 and 9–10, …). A micro-batch then crosses each GPU v times, and each pass is v times shorter, so the fill and drain shrink: bubble = **(p − 1)/(v·m)**. The cost: v times more point-to-point sends per micro-batch, and m must be a multiple of p. Zero-bubble / DualPipe go further by splitting backward into input-gradient (on the critical path) and weight-gradient (can be done later, to fill the holes).
+
+**Check against:** Playbook, Pipeline Parallelism; P1 above.
+**Self-grade:** ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q2 · CP and EP in one paragraph each · type: explain · ⏱ 10 min
+
+**A complete answer covers:** for each: (a) what is sharded; (b) which collective it needs and how big; (c) the situation that calls for it.
+
+> **Context parallelism (CP).** **(a)** Shards the *sequence* of every activation, attention included: each of the c ranks holds T/c tokens for the whole layer (SP only did that for LayerNorm / dropout, and gathered the sequence back for attention). **(b)** Attention needs every key and value, so **ring attention** passes the K, V blocks around the ring with point-to-point sends: c − 1 hops per layer, each 2·B·(T/c)·C values, overlapped with computing attention on the block already received (an online softmax, exactly like FlashAttention's tiles). Weights are replicated across the CP group, so their gradients are all-reduced like DP. With a causal mask the work is uneven, so the sequence is split zig-zag (each rank gets an early and a late chunk). **(c)** Very long contexts (32k–1M tokens), where the activations of a single sequence don't fit even with TP + SP + recomputation.
+>
+> **Expert parallelism (EP).** **(a)** Shards the *experts* of a mixture-of-experts layer: each of the e ranks holds E/e of the experts' weights; attention and everything else are handled by DP / TP as usual. **(b)** The router sends each token to its top-k experts, so an **all-to-all** dispatches the tokens' hidden vectors to the ranks that own those experts, and a second all-to-all brings the results back: about 2·k·B·T·C values per MoE layer in forward, the same again in backward. Load imbalance (one popular expert) makes everyone wait. **(c)** MoE models with many experts (DeepSeek-V3: 256 per layer), where the expert weights are too big to replicate on every GPU but each token only uses a few of them.
+
+**Check against:** Playbook, Context Parallelism and Expert Parallelism.
+**Self-grade:** ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q3 · Pick a configuration · type: compare · ⏱ 10 min
+
+**A complete answer covers:** for a 70B dense model on 64 nodes × 8 GPUs (80 GB, NVLink inside nodes): (a) TP degree and why; (b) whether you need PP and why; (c) what DP/ZeRO stage across the rest; (d) the one number you'd check first to see if it's communication-bound.
+
+> **(a) TP = 8**, the whole NVLink node. TP's 4 all-reduces per layer per micro-batch are on the critical path, so it must stay on NVLink; 8 is the most a node gives. Per GPU that's 70B / 8 = 8.75B parameters.
+>
+> **(b) Not strictly.** With TP = 8 and ZeRO-1 across DP = 64, the static memory per GPU is bf16 weights + grads 4 B × 8.75B = 35 GB, plus Adam (12 B × 8.75B = 105 GB) / 64 = 1.6 GB, so ~37 GB. Activations at T = 4096, micro-batch 1, with SP and selective recomputation (h = 8192, 80 layers): sbh·34/t per layer = 4096 · 8192 · 34 / 8 B ≈ 143 MB, × 80 ≈ 11.4 GB. ~49 GB fits in 80 GB. PP = 2–4 becomes worth it if you want longer sequences, bigger micro-batches, or a slower inter-node network (PP only sends one activation per micro-batch per boundary).
+>
+> **(c) DP = 64 across the nodes with ZeRO-1** (or ZeRO-2). Its reduce-scatter + all-gather overlap with backward and with the gradient-accumulation steps; ZeRO-3 isn't needed because the model already fits, and it would add 50% more communication.
+>
+> **(d)** **Compute time per step vs the DP communication time.** Here: 6 · 70B · 4M tokens / (512 GPUs × ~400 TFLOP/s) ≈ 8 s of compute vs moving each GPU's 8.75B bf16 gradient shard twice (reduce-scatter + all-gather, ~35 GB) at ~50 GB/s ≈ 0.7 s. A ratio of ~0.1 that overlaps is fine. For TP the same check is per layer: (B·T·C bytes / NVLink bandwidth) vs that layer's matmul time.
+
+**Check against:** Playbook, "Finding the Best Training Configuration"; scaling book, *Training*.
+**Self-grade:** ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+## Week checkpoints
+
+#### C1 · 7B with Adam in mixed precision · type: derive
+
+**A complete answer covers:** (a) ≈ 16 B/param ≈ 112 GB before activations, by group; (b) per-GPU memory with ZeRO-1, -2, -3 on 8 GPUs; (c) which stage first fits on 80 GB GPUs, and what activations add at B = 1, T = 4096 (Korthikanti with selective recomputation).
+
+> **(a)** Per parameter: bf16 weights 2 B + bf16 gradients 2 B + fp32 master weights 4 B + Adam m 4 B + v 4 B = **16 B**. Ψ = 7B → 14 + 14 + 84 = **112 GB**.
+>
+> **(b)** On N = 8 GPUs (ZeRO paper: 2Ψ + 2Ψ + 12Ψ, shard more of it at each stage):
+> - DDP: 16Ψ = **112 GB**
+> - ZeRO-1 (optimizer state sharded): 2Ψ + 2Ψ + 12Ψ/8 = 14 + 14 + 10.5 = **38.5 GB**
+> - ZeRO-2 (+ gradients): 2Ψ + 14Ψ/8 = 14 + 12.25 = **26.25 GB**
+> - ZeRO-3 (+ weights): 16Ψ/8 = **14 GB**
+>
+> **(c)** **ZeRO-1** is the first that fits the static part. Activations (Llama-2-7B shape: h = 4096, a = 32, L = 32) at B = 1, T = 4096 with selective recomputation: sbh·34 = 4096 · 4096 · 34 B ≈ 570 MB per layer, × 32 ≈ **18 GB**, so ZeRO-1 totals ~57 GB and fits on 80 GB. Without recomputation the 5as/h term adds 5 · 32 · 4096 / 4096 = 160 more per sbh: 194·sbh ≈ 3.3 GB per layer, ~104 GB, which doesn't fit (FlashAttention removes that term the same way).
+
+#### C2 · Communication per step: DDP vs ZeRO-3 · type: derive
+
+**A complete answer covers:** (a) the collectives each runs and their volumes in Ψ; (b) the time for a 7B model on 8 GPUs at 100 GB/s busbw with the α–β model; (c) why the ring all-reduce is bandwidth-optimal.
+
+> **(a)** DDP: one all-reduce of the gradients = reduce-scatter + all-gather, **2Ψ** values per rank. ZeRO-1/2: reduce-scatter the gradients (Ψ) + all-gather the updated weights (Ψ) = **2Ψ**, the same. ZeRO-3: all-gather the weights in forward (Ψ), again in backward (Ψ), reduce-scatter the gradients (Ψ) = **3Ψ**, 1.5×.
+>
+> **(b)** bf16 gradients: S = 2 B × 7B = 14 GB. With busbw, an all-reduce takes 2(p − 1)/p · S / busbw = 1.75 · 14 / 100 = **245 ms**; the α term is 2(p − 1)·α = 14 × ~10 µs ≈ 0.1 ms per call, negligible at this size even with ~500 buckets (~50 ms if none of it overlapped, and most of it does). ZeRO-3: three collectives of (p − 1)/p · S / busbw = 122.5 ms each = **368 ms**. Both overlap with compute when bucketed / prefetched.
+>
+> **(c)** In an all-reduce every rank must *send* out at least (p − 1)/p of its data (the other ranks' chunks need its contribution) and *receive* (p − 1)/p of the result. That's 2(p − 1)/p · S per rank at minimum, and the ring hits it exactly: reduce-scatter p − 1 steps of S/p, then all-gather p − 1 steps of S/p, with every link busy in both directions at every step. The bytes per rank don't grow with p; only the α term (2(p − 1) steps) does.
+
+#### C3 · TP inside, PP across · type: explain
+
+**A complete answer covers:** (a) TP's bytes per layer and why they're on the critical path; (b) PP's bytes per stage boundary; (c) the bubble formula and how m and interleaving change it.
+
+> **(a)** TP: 4 all-reduces of B·T·C per layer per step (2 forward, 2 backward), e.g. 4 × 12.6 MB for GPT-2 at B = 4, T = 1024, fp32. Each one sits between two matmuls that need its result, so nothing can overlap it: it must run at NVLink speed, inside a node (Day 5 Q5).
+>
+> **(b)** PP: one B·T·C activation per micro-batch per stage boundary in forward and its gradient in backward, point-to-point, and only at the p − 1 boundaries, not at every layer. Small and latency-tolerant, so PP can cross nodes.
+>
+> **(c)** Bubble / ideal = (p − 1)/m: more micro-batches shrink it (1F1B keeps the memory at p micro-batches while m grows); interleaving v chunks per GPU makes it (p − 1)/(v·m), for v× the point-to-point traffic.
+
+#### C4 · Activation recomputation · type: explain
+
+**A complete answer covers:** (a) Korthikanti's per-layer formula and your fp32 version; (b) your measured none / attn / full numbers; (c) why selective is the default.
+
+> **(a)** Korthikanti, 16-bit activations with dropout: **sbh(34 + 5as/h)** bytes per layer (34 = the (s, b, h)-sized tensors attention, MLP and the LayerNorms save; 5as/h = the a·s² scores, softmax and dropout mask). Ours (fp32, no dropout, `activation_memory`): per block **16 (B, T, C) tensors × 4 B**, plus one (B, nh, T, T) fp32 tensor for manual attention; the LM head adds 2 (B, T, C) + the (B, T, V) log-softmax. It matched every measurement within 0.3%.
+>
+> **(b)** GPT-2, B = 4, T = 1024, manual attention: none **5,432 MiB, 1,145 ms** · attn **3,115 MiB, 1,259 ms** · full **954 MiB, 1,434 ms**. SDPA without any recomputation already sits at 3,117 MiB and 1,031 ms.
+>
+> **(c)** The attention scores are the largest saved tensors (here 5as/h = 5 · 12 · 1024 / 768 = 80 against 34) but the cheapest to recompute (a softmax and a scale, almost no FLOPs). So recomputing only them saves most of the memory for ~10% time (2.3 GiB for +10%), while full recomputation reruns every matmul (+25%). FlashAttention / SDPA does exactly this inside its kernel, which is why it's the default.
+
+#### C5 · Overlap · type: explain
+
+**A complete answer covers:** (a) how bucketing + hooks overlap DP communication with backward; (b) what stays exposed; (c) your measured overlap and best bucket size vs the α–β prediction.
+
+> **(a)** Backward produces gradients last layer first. A post-accumulate-grad hook on each parameter copies its gradient into a bucket (filled in reverse parameter order); when a bucket is full it launches an **async** all-reduce on NCCL's stream and backward keeps going on the compute stream. One `wait` at the end (`finish()`) before the optimizer.
+>
+> **(b)** Whatever finishes last: the final bucket's all-reduce can't start before backward ends. In GPT-2 that's the tied `wte` (154.5 MB, its gradient completes at the embedding lookup, the very last op), **~38 ms** exposed whatever the bucket size. On top of that, compute slows ~10% while NCCL shares the SMs and memory bandwidth (238.5 → 261 ms).
+>
+> **(c)** Measured on 2×T4: naive 369.6 ms (130 ms exposed), bucketed **307.7 ms (68% overlapped**, 44 ms exposed), DDP 320.0 ms (64%). Bucket sweep: 318 / 324 / 320 / 348 / 413 ms at 1 / 5 / 25 / 100 / 500 MiB. The α–β crossover is 437 KiB, so any bucket ≥ ~1 MiB is bandwidth-bound and the per-call α is no longer the issue; past ~25 MiB, bigger buckets only delay the first launch and grow the exposed last bucket. Best: 1–25 MiB, flat, as predicted.

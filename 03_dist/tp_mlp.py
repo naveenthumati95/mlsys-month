@@ -30,92 +30,104 @@ RESULTS = os.path.join(HERE, "results")
 sys.path.insert(0, os.path.dirname(HERE))
 
 
-# ----------------------------------------------------------------------------- your part
+# ----------------------------------------------------------------------------- the TP layers
 
 class _CopyToTP(torch.autograd.Function):
-    """TODO(you)
-    What: f. Forward: returns its input unchanged. Backward: the incoming gradient summed over all ranks.
-    Done when: pytest -q tests/test_tp_mlp.py
+    """f. Forward: the input unchanged. Backward: the incoming gradient summed over all ranks.
+
+    Every rank feeds the same x into its own slice of c_fc, so x's true gradient is the sum of the
+    gradients each rank's slice sends back. f is where that sum happens.
     """
 
     @staticmethod
     def forward(ctx, x):
-        raise NotImplementedError
+        return x.view_as(x)  # a new tensor object, so autograd records this op
 
     @staticmethod
     def backward(ctx, grad):
-        raise NotImplementedError
+        grad = grad.contiguous().clone()  # all_reduce works in place: don't overwrite a tensor autograd still uses
+        dist.all_reduce(grad)  # SUM
+        return grad
 
 
 class _ReduceFromTP(torch.autograd.Function):
-    """TODO(you)
-    What: g. Forward: its input summed over all ranks. Backward: returns the incoming gradient unchanged.
-    Done when: pytest -q tests/test_tp_mlp.py
+    """g. Forward: the input summed over all ranks. Backward: the incoming gradient unchanged.
+
+    Each rank's c_proj returns a partial product; the layer's output is their sum. The sum's gradient with
+    respect to each term is the identity, so backward passes the gradient through untouched.
     """
 
     @staticmethod
     def forward(ctx, x):
-        raise NotImplementedError
+        x = x.contiguous().clone()
+        dist.all_reduce(x)  # SUM
+        return x
 
     @staticmethod
     def backward(ctx, grad):
-        raise NotImplementedError
+        return grad
 
 
 class ColumnParallelLinear(nn.Module):
-    """TODO(you)
-    What: this rank's share of a Linear split by output features.
-    Takes: full  the unsplit nn.Linear(in, out), identical on every rank; out divisible by p.
-    Holds: self.weight (out/p, in) and self.bias (out/p,): rank r's block of output features, as nn.Parameters
-           (copies, not views of the full layer).
-    forward(x): (..., in) -> (..., out/p), this rank's output features.
-    Done when: pytest -q tests/test_tp_mlp.py
+    """This rank's share of a Linear split by output features.
+
+    full is the unsplit nn.Linear(in, out), identical on every rank, out divisible by p.
+    PyTorch stores the weight as (out, in), so "split by output columns of the math" = rows of the tensor:
+    rank r keeps weight rows r*out/p ... (r+1)*out/p and the matching bias slice.
+    forward(x): (..., in) -> (..., out/p), this rank's output features; no communication.
     """
 
     def __init__(self, full: nn.Linear):
         super().__init__()
-        raise NotImplementedError
+        p, r = dist.get_world_size(), dist.get_rank()
+        self.weight = nn.Parameter(full.weight.detach().chunk(p, dim=0)[r].clone())  # (out/p, in)
+        self.bias = nn.Parameter(full.bias.detach().chunk(p, dim=0)[r].clone())  # (out/p,)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError
+        return F.linear(x, self.weight, self.bias)
 
 
 class RowParallelLinear(nn.Module):
-    """TODO(you)
-    What: this rank's share of a Linear split by input features.
-    Takes: full  the unsplit nn.Linear(in, out), identical on every rank; in divisible by p.
-    Holds: self.weight (out, in/p): rank r's block of input features; self.bias (out,): the whole bias. Both
-           nn.Parameters (copies).
-    forward(x): (..., in/p) -> (..., out), this rank's partial product WITHOUT the bias (the partial products of
-           all ranks add up to the unsplit layer's output minus its bias).
-    Done when: pytest -q tests/test_tp_mlp.py
+    """This rank's share of a Linear split by input features.
+
+    full is the unsplit nn.Linear(in, out), identical on every rank, in divisible by p.
+    Rank r keeps weight columns r*in/p ... (r+1)*in/p, which multiply exactly the in/p features the
+    column-parallel layer before it produced on this rank. The bias is kept whole: added once after the sum
+    (in TPMLP), not once per rank.
+    forward(x): (..., in/p) -> (..., out), this rank's partial product without the bias.
     """
 
     def __init__(self, full: nn.Linear):
         super().__init__()
-        raise NotImplementedError
+        p, r = dist.get_world_size(), dist.get_rank()
+        self.weight = nn.Parameter(full.weight.detach().chunk(p, dim=1)[r].clone())  # (out, in/p)
+        self.bias = nn.Parameter(full.bias.detach().clone())  # (out,), whole
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError
+        return F.linear(x, self.weight)  # no bias here: p ranks would add it p times
 
 
 class TPMLP(nn.Module):
-    """TODO(you)
-    What: the tensor-parallel version of an mlsys.gpt.MLP.
-    Takes: mlp  the unsplit MLP (c_fc, gelu, c_proj), identical on every rank.
-    Holds: self.c_fc = ColumnParallelLinear(mlp.c_fc), self.c_proj = RowParallelLinear(mlp.c_proj), and the GELU.
-    forward(x): (B, T, C) -> (B, T, C), the same output as mlp(x), on every rank.
-    Must: in backward, the gradient reaching x is the unsplit MLP's x gradient on every rank, and every parameter's
-          .grad is the matching block of the unsplit MLP's gradient (all of it, for a parameter held whole).
-    Done when: pytest -q tests/test_tp_mlp.py
+    """The tensor-parallel version of an mlsys.gpt.MLP: f -> column -> GELU -> row -> g -> + bias.
+
+    GELU is applied locally because each rank holds whole hidden features (column split); splitting c_fc by
+    rows instead would need a sum before the nonlinearity, i.e. one more all-reduce.
+    Output and x's gradient equal the unsplit MLP's on every rank; each weight's .grad is the matching block
+    of the unsplit gradient, and the c_proj bias's .grad is the whole one (g's backward is the identity, so
+    every rank sees the full output gradient).
     """
 
     def __init__(self, mlp: nn.Module):
         super().__init__()
-        raise NotImplementedError
+        self.c_fc = ColumnParallelLinear(mlp.c_fc)
+        self.gelu = nn.GELU(approximate="tanh")
+        self.c_proj = RowParallelLinear(mlp.c_proj)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError
+        x = _CopyToTP.apply(x)  # f: all-reduce in backward
+        h = self.gelu(self.c_fc(x))  # (B, T, 4C/p), local
+        y = _ReduceFromTP.apply(self.c_proj(h))  # g: all-reduce in forward
+        return y + self.c_proj.bias
 
 
 # ----------------------------------------------------------------------------- plumbing

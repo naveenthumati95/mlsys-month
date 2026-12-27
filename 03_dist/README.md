@@ -19,6 +19,7 @@ Days 1–2 run on one T4 through [`colab.ipynb`](colab.ipynb) (run the setup cel
 - `dp_report.py`: the DDP bucket-size sweep plot (`results/bucket_sweep.png`) and, from each trace, how much NCCL kernel time ran alongside compute kernels (overlapped) and how much alone (exposed).
 - `zero1.py` + `tests/test_zero1.py`: ZeRO stage 1 from scratch (the weights live in one flat fp32 buffer; reduce-scatter the gradients, AdamW on this rank's slice, all-gather the weights), checked against plain AdamW on 2 and 3 processes; the launcher compares memory per GPU and ms per step with DDP. → `results/zero1.csv`.
 - `tp_mlp.py` + `tests/test_tp_mlp.py`: Megatron-style tensor-parallel MLP (f, column-parallel `c_fc`, GELU, row-parallel `c_proj`, g), checked against the unsplit MLP on 2 and 4 processes (output, input gradient, every weight-gradient slice); the launcher times it against the unsplit MLP on one GPU. → `results/tp_mlp.csv`.
+- [`decision_table.md`](decision_table.md): one row per parallelism scheme (DP, ZeRO-1/2/3, TP, SP, PP, CP, EP): what it shards, what it sends and how often, whether that's on the critical path, where it lives, when it wins and when it hurts; plus the 5D recipe.
 - `mlsys/dist.py`: `setup`, `reduce_scatter` and `all_gather` (NCCL's ops, with gloo fallbacks so every test runs on the CPU), `run_workers` for the tests.
 
 ## Results (Tesla T4)
