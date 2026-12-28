@@ -4,6 +4,8 @@ GPT-2 (124M) in one file.
 Defaults reproduce GPT-2 exactly (hand-written attention, vocab 50257), so the HF parity test holds.
 Speedup-ladder switches live in GPTConfig: attn_impl="sdpa" (rung R4) and vocab_size=50304 (rung R5).
 Week 3: act_ckpt="attn" (recompute only the attention core in backward) or "full" (recompute every block).
+Week 4: model(idx, cache=cache) runs only the new tokens and reuses the keys and values of earlier ones
+(04_inference/kvcache.py). Without a cache, nothing changes.
 Precision, torch.compile and the optimizer are applied by the harness (01_perf/bench.py), not here.
 
 Module names deliberately match HuggingFace's GPT2LMHeadModel state_dict keys
@@ -48,9 +50,9 @@ class CausalSelfAttention(nn.Module):
         # out of state_dict(), so the keys line up with HF's parameter keys.
         self.register_buffer('causal_mask', torch.tril(torch.ones(config.block_size, config.block_size)), persistent=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cache=None, layer: int | None = None) -> torch.Tensor:
         """
-        x: (B, T, C) -> (B, T, C)
+        x: (B, T, C) -> (B, T, C). With a cache, T counts only the new tokens and `layer` is this block's index.
           1. qkv = c_attn(x)                               -> (B, T, 3C)
           2. split into q, k, v along the last dim          -> each (B, T, C)
           3. each: view to (B, T, nh, hs), transpose(1, 2)  -> (B, nh, T, hs)
@@ -73,7 +75,9 @@ class CausalSelfAttention(nn.Module):
         assert q.shape == k.shape == v.shape == (B, nh, T, hs), q.shape
         # act_ckpt == "attn": the attention core runs under activation checkpointing, so the tensors it creates
         #   are not kept for backward but recomputed during it (tests/test_act_ckpt.py).
-        if self.act_ckpt == "attn":
+        if cache is not None:
+            y = self._attn_cached(q, k, v, cache, layer)
+        elif self.act_ckpt == "attn":
             y = torch.utils.checkpoint.checkpoint(self._attn_core, q, k, v, use_reentrant = False)
         else:
             y = self._attn_core(q, k, v)
@@ -105,6 +109,18 @@ class CausalSelfAttention(nn.Module):
             y = att @ v
         return y
 
+    def _attn_cached(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cache, layer: int) -> torch.Tensor:
+        """
+        TODO(you)
+        What: attention for T new tokens on top of the tokens already in the cache.
+        Takes: q, k, v of the new tokens only, each (B, nh, T, hs); a KVCache; this block's layer index.
+        Returns: y, (B, nh, T, hs).
+        Must: be causal for any T and any number of cached tokens (T > 1 on a non-empty cache included),
+              and work for both attn_impl values.
+        Done when: pytest -q tests/test_kvcache.py -k "logits or causal"
+        """
+        raise NotImplementedError
+
 class MLP(nn.Module):
     def __init__(self, config: GPTConfig):
         super().__init__()
@@ -131,9 +147,9 @@ class Block(nn.Module):
         self.ln_2 = nn.LayerNorm(config.n_embd)
         self.mlp = MLP(config)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cache=None, layer: int | None = None) -> torch.Tensor:
         """x + attn(ln_1(x)), then x + mlp(ln_2(x))"""
-        x = x + self.attn(self.ln_1(x))
+        x = x + self.attn(self.ln_1(x), cache, layer)
         x = x + self.mlp(self.ln_2(x))
         return x
 
@@ -175,12 +191,16 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, idx: torch.Tensor, targets: torch.Tensor | None = None):
+    def forward(self, idx: torch.Tensor, targets: torch.Tensor | None = None, cache=None):
         """
         idx: (B, T) token ids, assert T <= block_size
         targets: (B, T) or None
-        Returns (logits (B, T, V), loss scalar or None).
+        cache: a KVCache or None. With a cache, idx holds only the new tokens.
+        Returns (logits (B, T, V), loss scalar or None). With a cache: (logits (B, 1, V), None).
         """
+        if cache is not None:
+            assert targets is None, "the KV cache is for inference only"
+            return self._forward_cached(idx, cache), None
         B, T = idx.shape
         assert T <= self.config.block_size
         tok_emb = self.transformer['wte'](idx)
@@ -201,6 +221,18 @@ class GPT(nn.Module):
             B, T, V = logits.shape
             loss = F.cross_entropy(logits.view(B * T, V), targets.view(B * T))
         return logits, loss
+
+    def _forward_cached(self, idx: torch.Tensor, cache) -> torch.Tensor:
+        """
+        TODO(you)
+        What: one inference pass over the new tokens only. The same call does prefill (T = prompt length, empty
+              cache), decode (T = 1) and one chunk of a prompt (any T, any cache).
+        Takes: idx, (B, T) new token ids; a KVCache holding the tokens before them.
+        Returns: logits of the last position only, (B, 1, V).
+        Must: leave the cache holding these T tokens too, and run lm_head on one position, not on all T.
+        Done when: pytest -q tests/test_kvcache.py -k logits
+        """
+        raise NotImplementedError
 
     @classmethod
     def from_pretrained(cls, model_type: str = "gpt2") -> "GPT":

@@ -1,0 +1,28 @@
+# 04_inference: serving GPT-2 efficiently
+
+Prefill and decode, the KV cache, batching, paged KV memory, and a study of chunked prefill on a T4.
+
+## Files
+| file | what it is |
+|---|---|
+| `kvcache.py` | `KVCache` (one fixed allocation for all layers) and greedy `generate` |
+| `../mlsys/gpt.py` | `model(idx, cache=cache)`: runs only the new tokens |
+| `decode_bench.py` | prefill time vs prompt length, decode ms/step and tok/s vs batch size, cached vs uncached generation |
+| `notes.md` | predictions, results, questions and answers |
+| `colab.ipynb` | the T4 runs |
+
+## Run
+```bash
+pytest -q tests/test_kvcache.py                                      # CPU, a few seconds
+python 04_inference/kvcache.py                                       # tiny model, cached == uncached
+python 04_inference/decode_bench.py --device cpu --model tiny        # dry run of the benchmark
+python 04_inference/decode_bench.py                                  # T4: writes results/{prefill,decode,generate}.csv
+```
+
+## Results
+
+### Prefill and decode on the T4 (Day 2)
+*(not measured yet)*
+
+## Gotchas
+- **Compare tokens in fp32 on the CPU.** In fp16 a different batch shape can flip a near-tie between two tokens, and the texts diverge from there.
