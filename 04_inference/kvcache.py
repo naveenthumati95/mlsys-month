@@ -14,51 +14,62 @@ from mlsys.gpt import GPT, GPTConfig
 
 class KVCache:
     """
-    TODO(you)
-    What: the keys and values of every token seen so far, for every layer. Memory is allocated once, for max_len
-          tokens, and never grows or moves.
-    Attributes used elsewhere: length (tokens currently stored, the same for all layers), max_len.
-    Done when: pytest -q tests/test_kvcache.py -k test_cache
+    The keys and values of every token seen so far, for every layer.
+
+    Memory is allocated once, for max_len tokens, so a step only writes the new tokens into their slots. Growing with
+    torch.cat would copy the whole cache at every step.
+
+    length: tokens currently stored, the same for all layers.
     """
 
     def __init__(self, cfg: GPTConfig, B: int, max_len: int, *, device="cpu", dtype=torch.float32):
-        """Takes: the model config, the batch size and the number of tokens to make room for. Starts empty."""
-        raise NotImplementedError
+        shape = (cfg.n_layer, B, cfg.n_head, max_len, cfg.n_embd // cfg.n_head)
+        self.k = torch.zeros(shape, device=device, dtype=dtype)
+        self.v = torch.zeros(shape, device=device, dtype=dtype)
+        self.max_len = max_len
+        self.length = 0
 
     def update(self, layer: int, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        What: store this layer's K and V for the T new tokens, right after the tokens already stored.
-        Takes: k, v, each (B, nh, T, hs).
-        Returns: (K, V) for all tokens so far, new ones included, each (B, nh, length + T, hs).
-        Must: leave length unchanged, because the other layers still have to write at the same position.
-              Raise an AssertionError if the new tokens don't fit in max_len.
+        Store this layer's k, v, each (B, nh, T, hs), after the tokens already there.
+        Returns (K, V) for all tokens so far, each (B, nh, length + T, hs): views into the cache, not copies.
+        length stays the same, because the other layers still have to write at the same position (see advance).
         """
-        raise NotImplementedError
+        start, end = self.length, self.length + k.shape[2]
+        assert end <= self.max_len, f"{end} tokens don't fit in a cache for {self.max_len}"
+        self.k[layer, :, :, start:end] = k
+        self.v[layer, :, :, start:end] = v
+        return self.k[layer, :, :, :end], self.v[layer, :, :, :end]
 
     def advance(self, T: int) -> None:
-        """What: count T more tokens as stored. Called once per forward pass, after every layer has updated."""
-        raise NotImplementedError
+        """Count T more tokens as stored. Called once per forward pass, after every layer has updated."""
+        self.length += T
 
     def reset(self) -> None:
-        """What: make the cache empty again without allocating anything."""
-        raise NotImplementedError
+        """Empty the cache without allocating: old values are never read again, only overwritten."""
+        self.length = 0
 
     def nbytes(self) -> int:
-        """Returns: the bytes allocated for K and V over all layers."""
-        raise NotImplementedError
+        """Bytes allocated for K and V over all layers."""
+        return self.k.nbytes + self.v.nbytes
 
 
 @torch.no_grad()
 def generate(model: GPT, idx: torch.Tensor, n: int, cache: KVCache) -> torch.Tensor:
     """
-    TODO(you)
-    What: greedy decoding (argmax) of n new tokens with a KV cache.
-    Takes: idx, (B, P) prompt ids; n >= 1; an empty cache with room for the run.
-    Returns: (B, P + n) ids, the prompt followed by the n new tokens.
-    Must: use exactly n forward passes, one over the whole prompt and n - 1 over a single token.
-    Done when: pytest -q tests/test_kvcache.py -k generate
+    Greedy decoding (argmax) of n new tokens: (B, P) prompt ids -> (B, P + n) ids. The cache must be empty.
+
+    n forward passes: one prefill over the prompt, which already gives the first new token, then n - 1 single-token
+    steps. The last token is never fed back, so the cache ends up holding P + n - 1 tokens.
     """
-    raise NotImplementedError
+    assert n >= 1 and cache.length == 0
+    out = [idx]
+    x = idx
+    for _ in range(n):
+        logits, _ = model(x, cache=cache)
+        x = logits[:, -1:].argmax(-1)
+        out.append(x)
+    return torch.cat(out, dim=1)
 
 
 @torch.no_grad()

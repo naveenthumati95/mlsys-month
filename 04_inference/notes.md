@@ -29,15 +29,15 @@ Setup for every card: **GPT-2 small (124M), fp16, eager PyTorch, Colab T4.** 1 K
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | bytes per token in one layer | |
-| b | KiB per token over all layers | |
-| c | MiB for one request of 1,024 tokens | |
-| d | requests of that length in 10 GiB | |
-| e | one such request as a % of the weight bytes | |
+| a | bytes per token in one layer | 2 × 12 × 64 × 2 bytes = 3,072 B |
+| b | KiB per token over all layers | 12 × 3,072 = 36,864 B = **36 KiB** |
+| c | MiB for one request of 1,024 tokens | 36 MiB |
+| d | requests of that length in 10 GiB | 10,240 ÷ 36 = **284** |
+| e | one such request as a % of the weight bytes | 37.7 MB ÷ 248.9 MB = 15% |
 
-> ✏️ **Prediction (KiB per token / requests in 10 GiB):**
+> **Prediction (KiB per token / requests in 10 GiB):** 36 KiB / 284 requests
 >
-> ✏️ **What limits the number of requests you can serve at once, in one line:**
+> **What limits the number of requests you can serve at once, in one line:** GPU memory for the cache. About 7 full-length requests already take as much memory as the whole model.
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -45,7 +45,7 @@ Setup for every card: **GPT-2 small (124M), fp16, eager PyTorch, Colab T4.** 1 K
 
 </details>
 
-**Check:** `KVCache(...).nbytes()` for B = 1, max_len = 1,024, fp16 gives **…** · ✏️ hit or miss:
+**Check:** `KVCache(...).nbytes()` for B = 1, max_len = 1,024, fp16 gives **37,748,736 bytes = 36.0 MiB**, so 36 KiB per token · **hit**
 
 ---
 
@@ -62,16 +62,16 @@ Setup for every card: **GPT-2 small (124M), fp16, eager PyTorch, Colab T4.** 1 K
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | ms to read the weights and the cache | |
-| b | tok/s if bandwidth were the only limit | |
-| c | ms to launch the kernels | |
-| d | step time, and tok/s | |
-| e | at batch 8: ms to read weights + 8 caches | |
-| f | at batch 8: step time, and total tok/s | |
+| a | ms to read the weights and the cache | (248.9 + 200 × 0.0369 = 256.3 MB) ÷ 259 GB/s = 0.99 ms |
+| b | tok/s if bandwidth were the only limit | 1 ÷ 0.99 ms ≈ 1,010 |
+| c | ms to launch the kernels | 150 × 28 µs = 4.2 ms |
+| d | step time, and tok/s | max(0.99, 4.2) = 4.2 ms → **≈ 240 tok/s** |
+| e | at batch 8: ms to read weights + 8 caches | (248.9 + 8 × 7.4 = 307.9 MB) ÷ 259 GB/s = 1.19 ms |
+| f | at batch 8: step time, and total tok/s | still 4.2 ms → 8 ÷ 4.2 ms **≈ 1,900 tok/s** |
 
-> ✏️ **Prediction (batch 1 tok/s / batch 8 tok/s):**
+> **Prediction (batch 1 tok/s / batch 8 tok/s):** ≈ 240 / ≈ 1,900
 >
-> ✏️ **Which limit wins at batch 1, and why, in one line:**
+> **Which limit wins at batch 1, and why, in one line:** launch overhead. The model is so small that the GPU finishes each kernel before Python has launched the next one, so the step runs about 4× slower than the bandwidth bound.
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -89,7 +89,13 @@ The number of kernels doesn't depend on the batch size. Compare b) with d): the 
 
 **A complete answer covers:** (a) FLOPs per weight byte loaded, for a 512-token prefill and for one decode step; (b) the T4's ridge point in fp16 (65 TFLOP/s ÷ 320 GB/s), and which side of it each phase is on; (c) what batching does to decode's position.
 
-> ✏️
+> **(a) FLOPs per weight byte.** Every token does one multiply and one add per weight, so 2 FLOPs per weight, and an fp16 weight is 2 bytes. That is 1 FLOP per byte for each token that shares the load. A 512-token prefill loads each block weight once and uses it for 512 tokens: about **512 FLOPs per byte**. A decode step loads the same weights for one token: about **1 FLOP per byte**.
+>
+> **(b) Against the ridge.** The T4's ridge point in fp16 is 65 TFLOP/s ÷ 320 GB/s ≈ 203 FLOPs per byte. Prefill at 512 is to the right of it, so it is compute-bound. Decode at 1 is about 200× to the left, so it is memory-bound: the compute units mostly wait for weights. A short prompt (under about 200 tokens) is on the memory-bound side too.
+>
+> **(c) What batching does.** B requests share one read of the weights, so the weight part of decode rises to about B FLOPs per byte. The KV cache doesn't get shared: each request reads its own. With 200 cached tokens (7.4 MB per request) the whole step does about B × 254 MFLOP over 249 + 7.4 × B MB, which gives 1 at B = 1, about 7 at B = 8 and about 17 at B = 32. It can never pass 254 ÷ 7.4 ≈ 34. So batching makes decode far more efficient, but it stays memory-bound, first because of the weights and later because of the caches.
+>
+> One caveat: this compares only compute and memory. For GPT-2 small in eager mode, P2 says a third limit, launching the kernels from Python, is reached before either.
 
 **Check against:** kipply, "Batch sizes"; `01_perf/notes.md`, the roofline section.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
@@ -100,7 +106,11 @@ The number of kernels doesn't depend on the batch size. Compare b) with d): the 
 
 **A complete answer covers:** (a) how many tokens go through the model to generate n tokens after a prompt of P, with and without a cache; (b) the memory it costs per token; (c) why memory, not compute, usually limits how many requests you can serve together.
 
-> ✏️
+> **(a) Tokens through the model.** Without a cache, every new token re-runs the whole sequence: P + (P + 1) + … + (P + n − 1) = **nP + n(n − 1)/2**. With a cache, the prompt goes through once and then each new token once, except the last one, which is never fed back: **P + n − 1**. For P = 64 and n = 200 that is 32,700 against 263, about 124× fewer. The time saved is smaller than that, because a one-token step is far less efficient per token than a long pass (Q1) and still pays the full launch overhead.
+>
+> **(b) Memory.** 2 × layers × heads × head size × bytes per value for every token of every request: 36 KiB per token for GPT-2 small in fp16, so 36 MiB for a full 1,024-token request.
+>
+> **(c) Why memory is the limit.** The weights are stored once, but every request needs its own cache, and the cache grows with every token. Adding a request to a decode batch costs little extra time, because the weight read is shared, so the batch can keep growing until the caches no longer fit. That is why serving systems work so hard on how KV memory is allocated: waste there directly lowers the batch size, and with it the throughput.
 
 **Check against:** kipply, "KV cache" and "Capacity"; P1 above.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:

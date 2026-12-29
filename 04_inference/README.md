@@ -21,8 +21,17 @@ python 04_inference/decode_bench.py                                  # T4: write
 
 ## Results
 
+### KV cache (Day 1)
+| | value |
+|---|---|
+| KV cache size, GPT-2 small, fp16 | 36 KiB per token, 36.0 MiB per 1,024-token request (15% of the weight bytes) |
+| Tokens through the model for 200 new tokens after a 64-token prompt | 263 with the cache, 32,700 without |
+| Cached vs uncached logits, prompt cut into pieces of any size | max abs diff < 1e-5 (CPU, fp32) |
+
 ### Prefill and decode on the T4 (Day 2)
 *(not measured yet)*
 
 ## Gotchas
+- **The causal mask on top of a non-empty cache is not square.** With T new tokens and S tokens in total it is (T, S), shifted right by the S − T cached ones. `is_causal=True` in `scaled_dot_product_attention` aligns the triangle to column 0 instead, which hides cached tokens. One-token steps need no mask.
+- **Every layer writes at the same position**, so the cache length moves once per forward pass, after the last layer, not inside `update`.
 - **Compare tokens in fp32 on the CPU.** In fp16 a different batch shape can flip a near-tie between two tokens, and the texts diverge from there.

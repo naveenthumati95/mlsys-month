@@ -111,15 +111,27 @@ class CausalSelfAttention(nn.Module):
 
     def _attn_cached(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cache, layer: int) -> torch.Tensor:
         """
-        TODO(you)
-        What: attention for T new tokens on top of the tokens already in the cache.
-        Takes: q, k, v of the new tokens only, each (B, nh, T, hs); a KVCache; this block's layer index.
-        Returns: y, (B, nh, T, hs).
-        Must: be causal for any T and any number of cached tokens (T > 1 on a non-empty cache included),
-              and work for both attn_impl values.
-        Done when: pytest -q tests/test_kvcache.py -k "logits or causal"
+        Attention for T new tokens on top of the tokens already in the cache.
+        q, k, v: the new tokens only, each (B, nh, T, hs) -> y (B, nh, T, hs). Causal for any T and any cache length.
         """
-        raise NotImplementedError
+        B, nh, T, hs = q.shape
+        past = cache.length
+        K, V = cache.update(layer, k, v)                   # keys and values of all S = past + T tokens
+        S = past + T
+        assert K.shape == V.shape == (B, nh, S, hs), K.shape
+        # New token i may attend to every cached token and to new tokens 0..i, so the mask is (T, S), not square:
+        # row i is True up to column past + i. is_causal=True would align the triangle to column 0 instead and hide
+        # most of the cache. A single new token may see everything, so decode steps need no mask.
+        mask = None
+        if T > 1:
+            mask = torch.ones(T, S, dtype=torch.bool, device=q.device).tril(diagonal=past)
+        if self.attn_impl == "sdpa":
+            return F.scaled_dot_product_attention(q, K, V, attn_mask=mask)
+        att = q @ K.transpose(-2, -1) * hs**-0.5
+        assert att.shape == (B, nh, T, S), att.shape
+        if mask is not None:
+            att = att.masked_fill(~mask, float('-inf'))
+        return att.softmax(dim=-1) @ V
 
 class MLP(nn.Module):
     def __init__(self, config: GPTConfig):
@@ -224,15 +236,19 @@ class GPT(nn.Module):
 
     def _forward_cached(self, idx: torch.Tensor, cache) -> torch.Tensor:
         """
-        TODO(you)
-        What: one inference pass over the new tokens only. The same call does prefill (T = prompt length, empty
-              cache), decode (T = 1) and one chunk of a prompt (any T, any cache).
-        Takes: idx, (B, T) new token ids; a KVCache holding the tokens before them.
-        Returns: logits of the last position only, (B, 1, V).
-        Must: leave the cache holding these T tokens too, and run lm_head on one position, not on all T.
-        Done when: pytest -q tests/test_kvcache.py -k logits
+        One inference pass over the new tokens only: (B, T) ids -> logits of the last position, (B, 1, V).
+        The same call does prefill (T = prompt length, empty cache), decode (T = 1) and one chunk of a prompt.
         """
-        raise NotImplementedError
+        B, T = idx.shape
+        past = cache.length
+        assert past + T <= self.config.block_size
+        pos = torch.arange(past, past + T, device=idx.device)  # positions continue where the cache ends
+        x = self.transformer['wte'](idx) + self.transformer['wpe'](pos)
+        for layer, block in enumerate(self.transformer['h']):
+            x = block(x, cache, layer)
+        cache.advance(T)  # once per pass: every layer has to write at the same position first
+        # Only the last position predicts a new token, so the (C, V) matmul runs on one position instead of T.
+        return self.lm_head(self.transformer['ln_f'](x[:, -1:]))
 
     @classmethod
     def from_pretrained(cls, model_type: str = "gpt2") -> "GPT":
