@@ -8,15 +8,19 @@ Prefill and decode, the KV cache, batching, paged KV memory, and a study of chun
 | `kvcache.py` | `KVCache` (one fixed allocation for all layers) and greedy `generate` |
 | `../mlsys/gpt.py` | `model(idx, cache=cache)`: runs only the new tokens |
 | `decode_bench.py` | prefill time vs prompt length, decode ms/step and tok/s vs batch size, cached vs uncached generation |
+| `engine/` | the serving engine: `request.py`, `block_manager.py` (block tables), `paged_kv.py` (the KV pool), `scheduler.py` (continuous batching), `engine.py` (the loop and the mixed prefill + decode forward pass) |
+| `engine_demo.py` | the same requests one by one and through the engine: tok/s, iterations, KV memory used |
 | `notes.md` | predictions, results, questions and answers |
 | `colab.ipynb` | the T4 runs |
 
 ## Run
 ```bash
 pytest -q tests/test_kvcache.py                                      # CPU, a few seconds
+pytest -q tests/test_blocks.py tests/test_scheduler.py tests/test_engine.py
 python 04_inference/kvcache.py                                       # tiny model, cached == uncached
 python 04_inference/decode_bench.py --device cpu --model tiny        # dry run of the benchmark
 python 04_inference/decode_bench.py                                  # T4: writes results/{prefill,decode,generate}.csv
+python 04_inference/engine_demo.py                                   # T4: writes results/engine.csv
 ```
 
 ## Results
@@ -29,6 +33,9 @@ python 04_inference/decode_bench.py                                  # T4: write
 | Cached vs uncached logits, prompt cut into pieces of any size | max abs diff < 1e-5 (CPU, fp32) |
 
 ### Prefill and decode on the T4 (Day 2)
+*(not measured yet)*
+
+### Continuous batching and paged KV on the T4 (Day 2)
 *(not measured yet)*
 
 ## Gotchas

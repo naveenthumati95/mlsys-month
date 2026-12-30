@@ -114,3 +114,128 @@ The number of kernels doesn't depend on the batch size. Compare b) with d): the 
 
 **Check against:** kipply, "KV cache" and "Capacity"; P1 above.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+## Day 2: decode on the T4, continuous batching, and paged KV memory
+
+Code: `BlockManager` in `04_inference/engine/block_manager.py`; `locate`, `write`, `gather` in `engine/paged_kv.py`; `preempt`, `schedule` in `engine/scheduler.py`. Around them: `engine/request.py`, `engine/engine.py` (the loop and the mixed forward pass), `engine_demo.py`.
+Setup for every card: **GPT-2 small (124M), fp16, eager PyTorch, Colab T4.**
+
+### Decode on the T4 (cells D1-a → D1-c)
+
+#### Q1 · The decode numbers against the formula · type: explain · ⏱ 15 min
+
+First fill in the "After running" line of Day 1, P2.
+
+**A complete answer covers:** (a) measured batch-1 tok/s against both limits in Day 1 P2 (bandwidth and launch time); (b) the measured bandwidth utilization (the `mbu` column), and why it is so far from the 72% in *GPT, Fast*; (c) at which batch size tok/s stops growing in proportion, and what limits it there (compare `launch_ms` with `step_ms`).
+
+> ✏️
+
+**Check against:** `results/decode.csv`; the *GPT, Fast* post, Steps 1–2.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+### Predictions (before running the engine)
+
+#### P1 · Contiguous slabs vs 16-token blocks ⏱ 10 min
+
+**Question.** What % of the allocated KV memory holds real tokens, with one 1,024-token slab per request and with 16-token blocks?
+
+**Given.**
+- Eight requests are running. They currently hold 60, 150, 300, 90, 700, 40, 220 and 510 tokens.
+- Slabs: every request gets room for 1,024 tokens when it starts, because its final length is unknown.
+- Blocks: every request holds just enough 16-token blocks for the tokens it has.
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | real tokens, all requests | |
+| b | tokens allocated with slabs | |
+| c | % used with slabs | |
+| d | blocks per request (round up), and the total | |
+| e | % used with blocks | |
+| f | the most tokens one request can waste with blocks | |
+
+> ✏️ **Prediction (slabs % / blocks %):**
+>
+> ✏️ **How many times more requests fit in the same memory with blocks:**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+60 tokens need 60 ÷ 16 = 3.75, so 4 blocks. The memory allocated with blocks is the total number of blocks × 16.
+
+</details>
+
+**After running** (`kv_used` and `kv_used_slab` in `results/engine.csv`; a different set of requests): measured **…** · ✏️ hit or miss:
+
+---
+
+#### P2 · Static vs continuous batching ⏱ 10 min
+
+**Question.** How many decode iterations do eight requests take with 4 slots, under static and under continuous batching?
+
+**Given.**
+- Output lengths in arrival order: 10, 80, 20, 100, 30, 60, 90, 15 tokens. One iteration gives every running request one token.
+- All eight are waiting at the start. Ignore the prefill passes.
+- Static: the first four run until the longest one is done, then the next four.
+- Continuous: a slot that becomes free takes the next waiting request at once.
+
+**Work it out.**
+| step | what to compute | ✏️ your number |
+|---|---|---|
+| a | static: first group + second group | |
+| b | continuous: when does each of the first four finish, and who takes that slot? | |
+| c | continuous: when does the last slot finish? | |
+| d | output tokens in total | |
+| e | average tokens per iteration, static and continuous | |
+
+> ✏️ **Prediction (static / continuous iterations):**
+>
+> ✏️ **Speedup, and where it comes from, in one line:**
+
+<details><summary>Hint (open if stuck for 5 minutes)</summary>
+
+Draw four rows, one per slot, and write start–end on every request. Request 5 starts at iteration 10, when request 1 is done.
+
+</details>
+
+**Check:** by hand, no run needed · ✏️ hit or miss:
+
+---
+
+### Questions (after the build)
+
+#### Q2 · Why does paging remove fragmentation? · type: explain · ⏱ 10 min
+
+**A complete answer covers:** (a) the three kinds of waste with contiguous slabs; (b) which of them blocks remove, and what is left; (c) what paging costs (an extra lookup, plus a copy or a custom attention kernel), and what a larger or smaller block size changes.
+
+> ✏️
+
+**Check against:** vLLM §3.1 and §4.1–4.3; P1 above.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q3 · Iteration-level scheduling and selective batching · type: explain · ⏱ 10 min
+
+**A complete answer covers:** (a) what goes wrong when a batch is fixed until all of its requests finish; (b) what the scheduler decides before every forward pass; (c) which layers can run on tokens of different requests packed together, and why attention can't.
+
+> ✏️
+
+**Check against:** Orca §3; P2 above; `forward_batch` in `engine/engine.py`.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
+
+---
+
+#### Q4 · Recompute or swap? · type: compare · ⏱ 10 min
+
+**Given.** A request with 500 cached tokens is evicted. The cache takes 36 KiB per token. Copies between GPU and CPU run at about 4 GB/s (Week 3). Prefill costs about 17 µs per token.
+
+**A complete answer covers:** (a) swap: bytes moved, and the time to move them out and back in; (b) recompute: the time to prefill the 500 tokens again; (c) which one is cheaper here, and what would have to change to flip the answer.
+
+> ✏️
+
+**Check against:** vLLM §4.5; the measured µs per token in `results/prefill.csv`.
+**Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:
