@@ -79,7 +79,7 @@ The number of kernels doesn't depend on the batch size. Compare b) with d): the 
 
 </details>
 
-**After running** (Day 2, `results/decode.csv`): measured **…** · ✏️ hit or miss:
+**After running** (Day 2, `results/decode.csv`): measured **188 tok/s at batch 1 (5.31 ms per step) and 1,406 tok/s at batch 8 (5.69 ms)** · **hit on the limit, but the number was too optimistic** (27% too fast at batch 1, 35% at batch 8). Launching takes 5.0 of the 5.3 ms, so launch overhead does set the speed. The estimate of 4.2 ms was low: it counted 150 kernels at 28 µs, while the measured launch time is about 33 µs per kernel. The step also runs about 300 view operations, which launch nothing but still cost Python time.
 
 ---
 
@@ -126,11 +126,15 @@ Setup for every card: **GPT-2 small (124M), fp16, eager PyTorch, Colab T4.**
 
 #### Q1 · The decode numbers against the formula · type: explain · ⏱ 15 min
 
-First fill in the "After running" line of Day 1, P2.
-
 **A complete answer covers:** (a) measured batch-1 tok/s against both limits in Day 1 P2 (bandwidth and launch time); (b) the measured bandwidth utilization (the `mbu` column), and why it is so far from the 72% in *GPT, Fast*; (c) at which batch size tok/s stops growing in proportion, and what limits it there (compare `launch_ms` with `step_ms`).
 
-> ✏️
+> **(a) Against both limits.** GPT-2 small decodes at **188 tok/s** at batch 1, which is 5.31 ms per step. Reading the weights and the cache would take 0.99 ms at 259 GB/s, so bandwidth alone would allow about 1,000 tok/s. The Python call that launches the kernels takes 5.01 ms, which is 94% of the step. So the step is overhead-bound: the GPU finishes its small kernels early and waits for the CPU.
+>
+> **(b) Bandwidth utilization.** `mbu` is **19%**, against 72% in *GPT, Fast*. Two things differ. Their model is much bigger (7B parameters, about 14 GB in fp16), so each kernel keeps the GPU busy for longer. And 72% is their result *after* `torch.compile` and a static cache removed most of the launch overhead. Their eager starting point was 25.5 tok/s against 107 after, which works out to about 17%, close to the 19% here. GPT-2 large shows the size effect alone: with 6× the weights and the same eager code, `mbu` doubles to 40%. (They divide by the A100's peak bandwidth and this benchmark by the achieved 259 GB/s. Against the T4's 320 GB/s peak, 19% becomes 15%.)
+>
+> **(c) Where batching stops helping.** For GPT-2 small it doesn't within this sweep. From B = 1 to 32 the step only grows from 5.3 to 6.0 ms, so throughput grows 28× to **5,329 tok/s**, and launching still takes 90% of the step. The number of kernels doesn't depend on the batch size, so extra requests are almost free until the GPU's own work takes longer than the launch. From bandwidth alone, that needs (249 + 8.7 × B) MB ÷ 259 GB/s ≈ 5.4 ms, so roughly B = 130. That is an estimate, not a measurement.
+>
+> GPT-2 large scales almost perfectly up to B = 16 (15×), and then doubling the batch to 32 gives only 1.5× more. The cause isn't clear from this run. The bandwidth bound is 11.3 ms, well below the 22.0 ms step, and the launch time itself rose from 15.5 to 20.8 ms, which more requests shouldn't cause. Launch times also jumped around elsewhere in the run (6 to 12 ms for the same kernels in the prefill rows), so noise on the Colab CPU is a likely explanation. Repeating B = 16, 32 and 64 would settle it.
 
 **Check against:** `results/decode.csv`; the *GPT, Fast* post, Steps 1–2.
 **Self-grade:** ✏️ ✅ solid · 🟡 shaky · ❌ re-read → what I missed:

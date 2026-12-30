@@ -33,7 +33,28 @@ python 04_inference/engine_demo.py                                   # T4: write
 | Cached vs uncached logits, prompt cut into pieces of any size | max abs diff < 1e-5 (CPU, fp32) |
 
 ### Prefill and decode on the T4 (Day 2)
-*(not measured yet)*
+Eager PyTorch, fp16, SDPA, random weights, Colab T4, Dec 30, one session. Decode starts from a 200-token cache. `launch` is the time until the Python call returns, `step` until the GPU is done. `mbu` = (weights + cache read) ÷ 259 GB/s ÷ step.
+
+| decode | B | launch ms | step ms | tok/s | mbu |
+|---|---|---|---|---|---|
+| GPT-2 small (124M) | 1 | 5.01 | 5.31 | 188 | 19% |
+| | 8 | 5.27 | 5.69 | 1,406 | 22% |
+| | 16 | 5.34 | 5.80 | 2,758 | 26% |
+| | 32 | 5.38 | 6.01 | 5,329 | 34% |
+| GPT-2 large (774M) | 1 | 14.98 | 15.49 | 65 | 40% |
+| | 8 | 15.43 | 16.14 | 496 | 45% |
+| | 16 | 15.51 | 16.37 | 977 | 53% |
+| | 32 | 20.76 | 21.97 | 1,457 | 52% |
+
+| prefill, step ms | T = 256 | 512 | 768 | 960 |
+|---|---|---|---|---|
+| GPT-2 small | 7.0 | 8.8 | 11.5 | 15.2 |
+| GPT-2 large | 24.5 | 46.8 | 75.0 | 91.9 |
+
+- **Eager decode is overhead-bound, not bandwidth-bound:** launching the kernels takes 90–97% of every decode step, for both models. Bandwidth alone would allow about 1,000 tok/s for GPT-2 small at batch 1, against 188 measured.
+- **Batching is almost free here:** 32× the requests cost GPT-2 small 13% more time per step.
+- **The KV cache hardly shows in the wall time of a short generation:** 200 tokens after a 64-token prompt take 1,046 ms with the cache and 1,101 ms without (GPT-2 small), although the cache cuts the tokens through the model by 124×. Both versions launch about the same number of kernels, and that is what takes the time. GPT-2 large gains more (3,477 vs 4,262 ms, 1.23×).
+- Launch times are noisy on Colab: the T = 64 and 128 prefill rows of GPT-2 small (8–12 ms) are slower than T = 256, so they are left out of the table.
 
 ### Continuous batching and paged KV on the T4 (Day 2)
 *(not measured yet)*
