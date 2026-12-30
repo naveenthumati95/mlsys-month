@@ -155,16 +155,16 @@ Setup for every card: **GPT-2 small (124M), fp16, eager PyTorch, Colab T4.**
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | real tokens, all requests | |
-| b | tokens allocated with slabs | |
-| c | % used with slabs | |
-| d | blocks per request (round up), and the total | |
-| e | % used with blocks | |
-| f | the most tokens one request can waste with blocks | |
+| a | real tokens, all requests | 60 + 150 + 300 + 90 + 700 + 40 + 220 + 510 = 2,070 |
+| b | tokens allocated with slabs | 8 × 1,024 = 8,192 |
+| c | % used with slabs | 2,070 ÷ 8,192 = **25%** |
+| d | blocks per request (round up), and the total | 4 + 10 + 19 + 6 + 44 + 3 + 14 + 32 = 132 |
+| e | % used with blocks | 2,070 ÷ (132 × 16 = 2,112) = **98%** |
+| f | the most tokens one request can waste with blocks | 15 (a last block that holds one token) |
 
-> ✏️ **Prediction (slabs % / blocks %):**
+> **Prediction (slabs % / blocks %):** 25% / 98%
 >
-> ✏️ **How many times more requests fit in the same memory with blocks:**
+> **How many times more requests fit in the same memory with blocks:** 8,192 ÷ 2,112 ≈ 3.9× at these lengths. The gain shrinks as requests get closer to 1,024 tokens.
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -189,15 +189,15 @@ Setup for every card: **GPT-2 small (124M), fp16, eager PyTorch, Colab T4.**
 **Work it out.**
 | step | what to compute | ✏️ your number |
 |---|---|---|
-| a | static: first group + second group | |
-| b | continuous: when does each of the first four finish, and who takes that slot? | |
-| c | continuous: when does the last slot finish? | |
-| d | output tokens in total | |
-| e | average tokens per iteration, static and continuous | |
+| a | static: first group + second group | max(10, 80, 20, 100) + max(30, 60, 90, 15) = 100 + 90 = **190** |
+| b | continuous: when does each of the first four finish, and who takes that slot? | request 1 at 10 → request 5 (10–40) · request 3 at 20 → request 6 (20–80) · request 5 at 40 → request 7 (40–130) · request 2 at 80 → request 8 (80–95) · request 4 at 100, nobody is left |
+| c | continuous: when does the last slot finish? | request 7, at **130** |
+| d | output tokens in total | 405 |
+| e | average tokens per iteration, static and continuous | 405 ÷ 190 = 2.1 · 405 ÷ 130 = 3.1 (of 4 slots) |
 
-> ✏️ **Prediction (static / continuous iterations):**
+> **Prediction (static / continuous iterations):** 190 / 130
 >
-> ✏️ **Speedup, and where it comes from, in one line:**
+> **Speedup, and where it comes from, in one line:** 190 ÷ 130 ≈ 1.5×. Slots are refilled as soon as they are free, instead of standing empty until the longest request of the group is done. What is left is the tail, when no requests are waiting.
 
 <details><summary>Hint (open if stuck for 5 minutes)</summary>
 
@@ -205,7 +205,7 @@ Draw four rows, one per slot, and write start–end on every request. Request 5 
 
 </details>
 
-**Check:** by hand, no run needed · ✏️ hit or miss:
+**Check:** a count of the iterations in a small simulation gives 190 and 130 · **hit**
 
 ---
 
