@@ -23,7 +23,14 @@ class PagedKV:
         Returns: (blocks, offsets), one physical block id and one offset inside it per token.
         Done when: pytest -q tests/test_blocks.py -k test_locate
         """
-        raise NotImplementedError
+        blocks = []
+        offsets = []
+        for i in range(start, stop):
+            lblk = i // self.block_size
+            off = i % self.block_size
+            blocks.append(table[lblk])
+            offsets.append(off)
+        return (blocks, offsets)
 
     def write(self, layer: int, blocks: torch.Tensor, offsets: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> None:
         """
@@ -32,7 +39,8 @@ class PagedKV:
         Takes: blocks, offsets, each (N,) int64, from locate(); k, v, each (N, nh, hs).
         Done when: pytest -q tests/test_blocks.py -k pool
         """
-        raise NotImplementedError
+        self.k[layer, blocks, offsets] = k
+        self.v[layer, blocks, offsets] = v
 
     def gather(self, layer: int, tables: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
@@ -44,4 +52,21 @@ class PagedKV:
         Must: index the pool once per tensor. No Python loop over requests or blocks.
         Done when: pytest -q tests/test_blocks.py -k pool
         """
-        raise NotImplementedError
+        K = self.k[layer, tables]
+        V = self.v[layer, tables]
+
+        K = K.permute(0, 3, 1, 2, 4).reshape(
+            tables.shape[0],
+            self.k.shape[3],
+            -1,
+            self.k.shape[4]
+        )
+
+        V = V.permute(0, 3, 1, 2, 4).reshape(
+            tables.shape[0],
+            self.v.shape[3],
+            -1,
+            self.v.shape[4]
+        )
+
+        return K, V

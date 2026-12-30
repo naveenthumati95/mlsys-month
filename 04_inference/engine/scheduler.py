@@ -38,7 +38,14 @@ class Scheduler:
                  generated so far are kept. Adds 1 to its n_preempted.
         Done when: pytest -q tests/test_scheduler.py -k evicts_the_newest
         """
-        raise NotImplementedError
+        evict = self.running.pop()
+        self.blocks.free(evict.id)
+        evict.n_cached = 0
+        evict.n_preempted += 1
+        self.waiting.appendleft(evict)
+
+        return evict
+
 
     def schedule(self) -> list[tuple[Request, int]]:
         """
@@ -54,4 +61,31 @@ class Scheduler:
         Must: return at least one entry whenever has_work is True.
         Done when: pytest -q tests/test_scheduler.py
         """
-        raise NotImplementedError
+        scheduled = []
+        while self.waiting and len(self.running) < self.max_running:
+            req = self.waiting[0]
+            if not self.blocks.can_allocate(req.id, req.n_tokens):
+                break
+            self.waiting.popleft()
+            self.blocks.allocate(req.id, req.n_tokens)
+            self.running.append(req)
+            scheduled.append((req, req.n_pending))
+
+        if scheduled:
+            return scheduled
+
+        for req in self.running.copy():
+            while (req in self.running and
+               not self.blocks.can_allocate(req.id, req.n_tokens)):
+                self.preempt()
+
+            if req not in self.running:
+                continue
+            pending = req.n_pending
+            self.blocks.allocate(req.id, req.n_tokens)
+            scheduled.append((req, pending))
+
+        if not scheduled and self.has_work:
+            return self.schedule()
+
+        return scheduled
