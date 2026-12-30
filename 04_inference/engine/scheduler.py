@@ -85,7 +85,4 @@ class Scheduler:
             self.blocks.allocate(req.id, req.n_tokens)
             scheduled.append((req, pending))
 
-        if not scheduled and self.has_work:
-            return self.schedule()
-
         return scheduled

@@ -41,7 +41,7 @@ class BlockManager:
         Returns: whether the free blocks are enough to get there. Changes nothing.
         """
         alloc = self._helper(n_tokens, rid)
-        return 0 <= alloc <= len(self.free_block_ids)
+        return alloc <= len(self.free_block_ids)
 
     def allocate(self, rid: int, n_tokens: int) -> None:
         """
